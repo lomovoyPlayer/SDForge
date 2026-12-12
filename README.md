@@ -11,8 +11,8 @@ A Krita plugin for 3D modeling of SDF scenes with raymarching rendering (ModernG
 
 ## Installation
 
-1. Close Krita.
-2. Open the resource folder: **Settings → Manage Resources → Open Resource Folder**. You need the `pykrita` subfolder (create it if missing). Default path: `%APPDATA%\krita\pykrita`.
+1. In Krita, open the resource folder: **Settings → Manage Resources → Open Resource Folder**, then go to the `pykrita` subfolder (create it if missing). The default path is `%APPDATA%\krita\pykrita`.
+2. Close Krita — a running Krita keeps the plugin's DLLs locked, so replacing an existing installation would fail.
 3. Copy three items into `pykrita`:
    - the `SDForge_alfa` folder;
    - the `piplib` folder;
