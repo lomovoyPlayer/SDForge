@@ -55,8 +55,10 @@ def _current_wgl_context_hex() -> str:
         return "n/a"
 
 _SHADER_WARMUP_SCRIPT = r"""
+import hashlib
 import json
 import sys
+import time
 import moderngl
 
 def main():
@@ -64,8 +66,26 @@ def main():
     specs = json.loads(raw)
     ctx = moderngl.create_context(standalone=True)
     try:
-        for spec in specs:
+        total = len(specs)
+        for index, spec in enumerate(specs, start=1):
+            name = spec.pop("_sdforge_name", "?")
+            started = time.perf_counter()
             prog = ctx.program(**spec)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            frag = spec.get("fragment_shader") or ""
+            vert = spec.get("vertex_shader") or ""
+            sys.stderr.write(
+                "SDForge.warmup: spec %d/%d (%s) compiled in %.0f ms, frag_hash=%s, vert_hash=%s\n"
+                % (
+                    index,
+                    total,
+                    name,
+                    elapsed_ms,
+                    hashlib.md5(frag.encode("utf-8")).hexdigest()[:8],
+                    hashlib.md5(vert.encode("utf-8")).hexdigest()[:8],
+                )
+            )
+            sys.stderr.flush()
             prog.release()
     finally:
         ctx.release()
@@ -335,7 +355,7 @@ class UniformAccessor:
 
 @dataclass
 class RenderTarget:
-    """FBO поверх Texture: поддерживает и fbo.read() на CPU, и чтение как sampler2D в следующем этапе."""
+    """FBO поверх одной или нескольких Texture (MRT): поддерживает fbo.read() на CPU и чтение как sampler2D."""
     name: str
     fbo: moderngl.Framebuffer
     color_tex: moderngl.Texture
@@ -343,9 +363,12 @@ class RenderTarget:
     size: tuple[int, int]
     components: int
     dtype: str
+    color_textures: tuple[moderngl.Texture, ...] = ()
+    attachment_names: tuple[str, ...] = ()
 
     def release(self) -> None:
-        for obj in (self.fbo, self.color_tex, self.depth_rb):
+        textures = self.color_textures if self.color_textures else (self.color_tex,)
+        for obj in (self.fbo, *textures, self.depth_rb):
             if obj is not None:
                 try:
                     obj.release()
@@ -395,6 +418,8 @@ class ResourcePool:
         cur = self.targets.get(name)
         if (
             cur is not None
+            and len(cur.color_textures) <= 1
+            and not cur.attachment_names
             and cur.size == (w, h)
             and cur.components == components
             and cur.dtype == dtype
@@ -404,6 +429,9 @@ class ResourcePool:
             return cur
 
         if cur is not None:
+            for att_name in cur.attachment_names:
+                self.textures.pop(att_name, None)
+                self._texture_meta.pop(att_name, None)
             self.targets.pop(name, None)
             cur.release()
 
@@ -416,8 +444,96 @@ class ResourcePool:
         if self.ctx.supports_labels:
             tex.label = f"rt_tex:{name}"
             fbo.label = f"rt_fbo:{name}"
-        rt = RenderTarget(name=name, fbo=fbo, color_tex=tex, depth_rb=depth_rb,
-                          size=(w, h), components=components, dtype=dtype)
+        rt = RenderTarget(
+            name=name,
+            fbo=fbo,
+            color_tex=tex,
+            depth_rb=depth_rb,
+            size=(w, h),
+            components=components,
+            dtype=dtype,
+            color_textures=(tex,),
+        )
+        self.targets[name] = rt
+        return rt
+
+    def ensure_mrt_target(
+        self,
+        name: str,
+        size: tuple[int, int],
+        attachments: Sequence[tuple[str, int, str]],
+        depth: bool = False,
+        filter_mode: tuple[int, int] = (moderngl.NEAREST, moderngl.NEAREST),
+    ) -> RenderTarget:
+        """
+        Создать или переиспользовать MRT RenderTarget (OpenGL 3.3+) с несколькими color attachments.
+        attachments: последовательность (att_name, components, dtype), например:
+            [("g_pos_dist", 4, "f4"), ("g_norm_mat", 4, "f4")]
+        Каждое вложение регистрируется в self.textures[att_name] для чтения через samplers.
+        """
+        if not attachments:
+            raise ValueError(f"ResourcePool.ensure_mrt_target('{name}'): attachments must not be empty")
+        w, h = max(1, int(size[0])), max(1, int(size[1]))
+        spec = tuple((str(att_name), int(comp), str(dt)) for att_name, comp, dt in attachments)
+        cur = self.targets.get(name)
+        if (
+            cur is not None
+            and cur.size == (w, h)
+            and (cur.depth_rb is not None) == bool(depth)
+            and len(cur.color_textures) == len(spec)
+            and len(cur.attachment_names) == len(spec)
+            and all(
+                t.components == comp and t.dtype == dt and an == att_name
+                for t, an, (att_name, comp, dt) in zip(cur.color_textures, cur.attachment_names, spec)
+            )
+        ):
+            for t in cur.color_textures:
+                t.filter = filter_mode
+            return cur
+
+        if cur is not None:
+            for att_name in cur.attachment_names:
+                self.textures.pop(att_name, None)
+                self._texture_meta.pop(att_name, None)
+            self.targets.pop(name, None)
+            cur.release()
+
+        tex_list: list[moderngl.Texture] = []
+        names: list[str] = []
+        for att_name, comp, dt in spec:
+            old_tex = self.textures.pop(att_name, None)
+            self._texture_meta.pop(att_name, None)
+            if old_tex is not None:
+                try:
+                    old_tex.release()
+                except Exception:
+                    pass
+            tex = self.ctx.texture((w, h), components=comp, dtype=dt)
+            tex.filter = filter_mode
+            tex.repeat_x = False
+            tex.repeat_y = False
+            if self.ctx.supports_labels:
+                tex.label = f"mrt_tex:{name}:{att_name}"
+            self.textures[att_name] = tex
+            self._texture_meta[att_name] = ("mrt", w, h, comp, dt)
+            tex_list.append(tex)
+            names.append(att_name)
+
+        depth_rb = self.ctx.depth_renderbuffer((w, h)) if depth else None
+        fbo = self.ctx.framebuffer(color_attachments=tex_list, depth_attachment=depth_rb)
+        if self.ctx.supports_labels:
+            fbo.label = f"rt_fbo:{name}"
+        rt = RenderTarget(
+            name=name,
+            fbo=fbo,
+            color_tex=tex_list[0],
+            depth_rb=depth_rb,
+            size=(w, h),
+            components=spec[0][1],
+            dtype=spec[0][2],
+            color_textures=tuple(tex_list),
+            attachment_names=tuple(names),
+        )
         self.targets[name] = rt
         return rt
 
@@ -646,6 +762,9 @@ class ResourcePool:
     def release_resource(self, name: str) -> None:
         rt = self.targets.pop(name, None)
         if rt is not None:
+            for att_name in rt.attachment_names:
+                self.textures.pop(att_name, None)
+                self._texture_meta.pop(att_name, None)
             rt.release()
         buf = self.buffers.pop(name, None)
         if buf is not None:
@@ -663,6 +782,9 @@ class ResourcePool:
 
     def release_all(self) -> None:
         for rt in self.targets.values():
+            for att_name in rt.attachment_names:
+                self.textures.pop(att_name, None)
+                self._texture_meta.pop(att_name, None)
             rt.release()
         self.targets.clear()
 
@@ -949,11 +1071,12 @@ class VertexStage(PipelineStage):
 
 @dataclass
 class TargetSpec:
-    """Спецификация целевого RenderTarget для FragmentStage."""
+    """Спецификация целевого RenderTarget для FragmentStage (включая MRT через attachments)."""
     name: str = "main"
     dtype: str | Callable[[PipelineContext], str] = "f1"
     size: Callable[[PipelineContext], tuple[int, int]] | None = None
     filter_mode: tuple[int, int] = (moderngl.LINEAR, moderngl.LINEAR)
+    attachments: Sequence[tuple[str, int, str]] | None = None
 
 
 @dataclass
@@ -1017,6 +1140,7 @@ class FragmentStage(PipelineStage):
         target_spec: TargetSpec | None = None,
         geometry_spec: GeometrySpec | None = None,
         render_state: RenderStateSpec | None = None,
+        target_attachments: Sequence[tuple[str, int, str]] | None = None,
     ):
         super().__init__(
             name=name,
@@ -1031,11 +1155,13 @@ class FragmentStage(PipelineStage):
             self.target_dtype = target_spec.dtype
             self.target_size = target_spec.size
             self.target_filter = target_spec.filter_mode
+            self.target_attachments = tuple(target_spec.attachments) if target_spec.attachments else None
         else:
             self.target = target
             self.target_dtype = target_dtype
             self.target_size = target_size
             self.target_filter = target_filter
+            self.target_attachments = tuple(target_attachments) if target_attachments else None
 
         if geometry_spec is not None:
             self.geometry_inputs = list(geometry_spec.inputs) if geometry_spec.inputs is not None else None
@@ -1100,15 +1226,24 @@ class FragmentStage(PipelineStage):
         if self.condition is not None and not self.condition(pctx):
             return 0
         size = self.target_size(pctx) if self.target_size is not None else (pctx.render_w, pctx.render_h)
-        dtype = self.target_dtype(pctx) if callable(self.target_dtype) else self.target_dtype
-        self._rt = pctx.pool.ensure_target(
-            self.target,
-            size=size,
-            components=4,
-            dtype=dtype,
-            depth=self.depth_test,
-            filter_mode=self.target_filter,
-        )
+        if self.target_attachments:
+            self._rt = pctx.pool.ensure_mrt_target(
+                self.target,
+                size=size,
+                attachments=self.target_attachments,
+                depth=self.depth_test,
+                filter_mode=self.target_filter,
+            )
+        else:
+            dtype = self.target_dtype(pctx) if callable(self.target_dtype) else self.target_dtype
+            self._rt = pctx.pool.ensure_target(
+                self.target,
+                size=size,
+                components=4,
+                dtype=dtype,
+                depth=self.depth_test,
+                filter_mode=self.target_filter,
+            )
 
         vert_src = self.vertex_shader(pctx) if callable(self.vertex_shader) else self.vertex_shader
         geom_src = self.geometry_shader(pctx) if callable(self.geometry_shader) else self.geometry_shader
@@ -1903,6 +2038,9 @@ class BasePipelineRenderer(QtCore.QObject):
     export_progress_changed = pyqtSignal(int, int)
     export_done = pyqtSignal(object)
     debug_report_ready = pyqtSignal(dict)
+    init_progress = pyqtSignal(int, int)
+    warmup_started = pyqtSignal()
+    warmup_finished = pyqtSignal(bool, str)
 
     # Внутренние сигналы доставки команд в QThread при use_thread=True
     _sig_initialize = pyqtSignal(dict)
@@ -2304,6 +2442,10 @@ class BasePipelineRenderer(QtCore.QObject):
         ok = (exit_code == 0 and exit_status == QProcess.NormalExit)
         if not ok:
             self._on_internal_debug_msg(f"SDForge.warmup failed (code={exit_code}): {err_text}")
+        elif err_text:
+            # Замеры прогрева пишутся в stderr и нужны даже при успешном завершении.
+            for line in err_text.splitlines():
+                log_debug(line)
         self.warmup_finished.emit(ok, "" if ok else (err_text or f"Exit code {exit_code}"))
 
         if auto_init and (ok or fallback):

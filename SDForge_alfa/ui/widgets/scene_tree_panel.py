@@ -144,6 +144,7 @@ class SceneTreePanel(QtWidgets.QWidget):
         controller.tree_loaded.connect(lambda _id: self.reload())
         controller.node_structure_changed.connect(self.reload)
         controller.selection_list_changed.connect(self._on_external_selection)
+        controller.node_updated.connect(self._on_node_updated)
 
     # ------------------------------------------------------------------
     # Построение дерева из params.scene_root
@@ -203,6 +204,14 @@ class SceneTreePanel(QtWidgets.QWidget):
                 child_item = self._build_item(child)
                 item.addChild(child_item)
         return item
+
+    def _on_node_updated(self, db_id: int) -> None:
+        """Узел обновлён из инспектора — синхронизируем подпись без перезагрузки."""
+        item = self._find_item(self.tree.invisibleRootItem(), db_id)
+        node = self.controller.find_node(db_id)
+        if item is None or node is None:
+            return
+        item.setText(0, getattr(node, "name", "") or self._auto_label(node))
 
     @staticmethod
     def _auto_label(node) -> str:

@@ -381,6 +381,29 @@ class SceneController(QtCore.QObject):
         if db_id is None:
             log_debug(localization.get_text("scene_controller.commit_node.no_db_id.log_debug"))
             return
+        self._write_node(node, name)
+        self.params.emit_scene_changed()
+        self.node_updated.emit(db_id)
+
+    def commit_nodes(self, nodes) -> None:
+        """Пакетный коммит: все узлы пишутся в БД, затем одна перерисовка
+        сцены и node_updated по каждому узлу."""
+        db_ids = []
+        for node in nodes or ():
+            if node is None or getattr(node, "db_id", None) is None:
+                continue
+            self._write_node(node, None)
+            db_ids.append(node.db_id)
+
+        if not db_ids:
+            return
+        self.params.emit_scene_changed()
+        for db_id in db_ids:
+            self.node_updated.emit(db_id)
+
+    def _write_node(self, node, name: Optional[str] = None) -> None:
+        """Записать параметры узла в БД (без сигналов и перерисовки)."""
+        db_id = node.db_id
         node_name = name if name is not None else getattr(node, "name", None)
         if isinstance(node, GroupOperation):
             self.repo.update_node(
@@ -417,9 +440,6 @@ class SceneController(QtCore.QObject):
                 )
             else:
                 self.repo.update_node(db_id, name=node_name)
-
-        self.params.emit_scene_changed()
-        self.node_updated.emit(db_id)
 
     #endregion
     # ------------------------------------------------------------------
@@ -524,6 +544,61 @@ class SceneController(QtCore.QObject):
                 result.extend(SceneController._iter_leaf_figures(child))
             return result
         return []
+
+    @staticmethod
+    def _iter_leaf_nodes(node) -> list:
+        """Все узлы-листья поддерева; для листа — он сам."""
+        if node is None:
+            return []
+        if isinstance(node, (TreeObject, Operation)):
+            return [node]
+        if isinstance(node, GroupOperation):
+            result = []
+            for child in node.childs:
+                result.extend(SceneController._iter_leaf_nodes(child))
+            return result
+        return []
+
+    def select_operation_index(self, index: int) -> None:
+        """Выделение по индексу операции (клик во вьюпорте); -1 — снять."""
+        operations = self.params.operations or []
+        figure = None
+        if index is not None and 0 <= int(index) < len(operations):
+            op = operations[int(index)]
+            figure = op.figure if op is not None else None
+
+        if figure is None:
+            self.select_nodes([])
+            return
+
+        node = self._find_node_by_figure(figure)
+        db_id = getattr(node, "db_id", None) if node is not None else None
+        if db_id is None:
+            # дерево пересобрано между кликом и ответом — оставляем выбор превьювера
+            return
+        self.select_nodes([db_id])
+
+    def _find_node_by_figure(self, figure):
+        """Узел дерева, которому принадлежит фигура (по идентичности объекта)."""
+        root = self.params.scene_root
+        if root is None or figure is None:
+            return None
+
+        def walk(node):
+            if isinstance(node, TreeObject):
+                if node.base_object.figure is figure:
+                    return node
+            elif isinstance(node, Operation):
+                if node.figure is figure:
+                    return node
+            elif isinstance(node, GroupOperation):
+                for child in node.childs:
+                    found = walk(child)
+                    if found is not None:
+                        return found
+            return None
+
+        return walk(root)
 
     def selected_node(self):
         return self.find_node(self.selected_node_id)

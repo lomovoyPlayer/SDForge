@@ -9,6 +9,12 @@ runtime id резолвится контроллером при коммите.
 
 from PyQt5 import QtCore, QtWidgets
 from ...core.data_classes import GroupOperation, Operation, TreeObject
+from ...core.math_utils import (
+    figures_center,
+    rotate_figures_around_point_euler,
+    translate_figures,
+    vec3,
+)
 from ...defaults import BINARY_OP_TYPE_NAMES, UNARY_OP_TYPE_NAMES, OP_TYPE_NAMES
 from .texture_picker_panel import TextureSlotsWidget
 from .forms import Form, FormField, AttrBinding, Binding
@@ -16,6 +22,47 @@ from .forms import Form, FormField, AttrBinding, Binding
 from ..scene_controller import SceneController
 from ..render_previewer import RenderPreviewParams
 from ... import localization
+
+
+def _same_value(a, b) -> bool:
+    """Сравнение значений атрибутов для подсказки «значения различаются»."""
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) < 1e-9
+    return a == b
+
+
+class _MultiAttrBinding(Binding):
+    """Атрибут нескольких объектов: чтение из первого (активного), запись во все.
+
+    targets — callable без аргументов, возвращающий актуальный список
+    объектов: цели пересоздаются при структурных изменениях дерева.
+    """
+
+    def __init__(self, targets, attr, commit=None, transform=None):
+        self._targets = targets
+        self._attr = attr
+        self._transform = transform
+        super().__init__(self._read, self._write, commit)
+
+    def _objects(self):
+        return [obj for obj in (self._targets() or ()) if obj is not None]
+
+    def _read(self):
+        objs = self._objects()
+        if not objs:
+            return None
+        value = getattr(objs[0], self._attr, None)
+        if value is not None and self._transform is not None:
+            value = self._transform(value)
+        return value
+
+    def _write(self, value):
+        for obj in self._objects():
+            setattr(obj, self._attr, value)
 
 
 
@@ -43,6 +90,12 @@ class InspectorPanel(QtWidgets.QScrollArea):
             self._on_history_focus_changed
         )
         self._mat_field = None
+
+        # Узлы-цели текущего режима и признак мульти-режима
+        self._targets: list = []
+        self._multi = False
+        # Поля мульти-режима для подсказки «значения различаются»: (field, targets, attr)
+        self._mixed_fields: list = []
 
         controller.selection_changed.connect(lambda _id: self.rebuild())
         controller.node_structure_changed.connect(self.rebuild)
@@ -151,87 +204,257 @@ class InspectorPanel(QtWidgets.QScrollArea):
             self._history_field = field
 
     def rebuild(self):
-        """Перестроить форму."""
+        """Перестроить форму под текущее выделение."""
         self._finish_history_edit()
         self._finish_wheel_history()
         self.form.clear()
         self._mat_field = None
-        node = self._node()
-        if node is None:
+        self._mixed_fields = []
+        self._targets = []
+        self._multi = False
+
+        nodes = self._selected_nodes()
+        if not nodes:
             self.form.add_widget(QtWidgets.QLabel(localization.get_text("inspector_panel.no_selection")))
             return
-        self.form.add_text(localization.get_text("inspector_panel.node_name"), self._bind_attr(self._node, "name"))
+
+        if len(nodes) > 1:
+            # Смешанный выбор считаем выбором листьев: группы игнорируются
+            leaves = [node for node in nodes if isinstance(node, (TreeObject, Operation))]
+            self._multi = True
+            self.form.add_widget(QtWidgets.QLabel(
+                localization.get_text("inspector_panel.selected_count", count=len(nodes))))
+            if not leaves:
+                self.form.add_widget(QtWidgets.QLabel(
+                    localization.get_text("inspector_panel.group_hint")))
+                return
+            self.form.add_widget(QtWidgets.QLabel(
+                localization.get_text("inspector_panel.multi_hint")))
+            self._targets = self._active_first(leaves)
+            self._build_figure_fields()
+            self._refresh_mixed_tooltips()
+            self._install_history_wheel_filters()
+            return
+
+        node = nodes[0]
+        self._targets = [node]
         if isinstance(node, GroupOperation):
+            self.form.add_text(localization.get_text("inspector_panel.node_name"), self._bind_attr(self._node, "name"))
             self._build_group_fields(node)
-        elif isinstance(node, (TreeObject, Operation)):
+            # Трансформации группы действуют на всех наследников,
+            # как если бы они были выделены все
+            leaf_nodes = SceneController._iter_leaf_nodes(node)
+            self._build_transform_fields(
+                lambda: self._figures_of_nodes(leaf_nodes),
+                lambda: self.controller.commit_nodes(leaf_nodes),
+            )
+        else:
+            self.form.add_text(localization.get_text("inspector_panel.node_name"), self._bind_attr(self._node, "name"))
             self._build_figure_fields(node)
         self._install_history_wheel_filters()
+
+    # ------------------------------------------------------------------
+    # Цели и режимы
+    # ------------------------------------------------------------------
+    #region
+    def _selected_nodes(self) -> list:
+        """Узлы текущего выделения без потерянных db_id."""
+        db_ids = list(getattr(self.controller, "selected_node_ids", None) or [])
+        if not db_ids:
+            # после удаления узла список пуст, а активный узел остаётся
+            primary = self.controller.selected_node_id
+            if primary is not None and primary >= 0:
+                db_ids = [primary]
+
+        nodes = []
+        for db_id in db_ids:
+            node = self.controller.find_node(db_id)
+            if node is not None:
+                nodes.append(node)
+        return nodes
+
+    def _active_first(self, nodes: list) -> list:
+        """Активный (последний выделенный) узел — первым."""
+        active_id = self.controller.selected_node_id
+        return sorted(nodes, key=lambda node: 0 if getattr(node, "db_id", None) == active_id else 1)
+
+    @staticmethod
+    def _bases_of_nodes(nodes) -> list:
+        bases = []
+        for node in nodes:
+            base = node.base_object if isinstance(node, TreeObject) else node
+            if base is not None:
+                bases.append(base)
+        return bases
+
+    @classmethod
+    def _figures_of_nodes(cls, nodes) -> list:
+        return [base.figure for base in cls._bases_of_nodes(nodes) if base.figure is not None]
+
+    def _target_bases(self):
+        """Базовые операции целей; активная — первой."""
+        return self._bases_of_nodes(self._targets)
+
+    def _target_figures(self):
+        """Фигуры целей; активная — первой."""
+        return self._figures_of_nodes(self._targets)
+
+    def _leaf_unary_enabled(self, node) -> bool:
+        if self._multi:
+            return any(isinstance(n, TreeObject) and n.unary_op is not None for n in self._targets)
+        return isinstance(node, TreeObject) and node.unary_op is not None
+
+    def _track_mixed(self, field, objs, attr):
+        """Запомнить поле мульти-режима для подсказки «значения различаются»."""
+        if self._multi:
+            self._mixed_fields.append((field, objs, attr))
+        return field
+
+    def _refresh_mixed_tooltips(self):
+        """Обновить подсказки «значения различаются» на полях мульти-режима."""
+        for field, objs, attr in self._mixed_fields:
+            values = [getattr(obj, attr, None) for obj in (objs() or ())]
+            mixed = len(values) > 1 and any(not _same_value(v, values[0]) for v in values[1:])
+            field.setToolTip(localization.get_text("inspector_panel.mixed_values") if mixed else "")
+
+    #endregion
+
+    def _operand_targets(self):
+        """Объекты-источники операндов бинарной операции (активный — первым)."""
+        if self._multi:
+            return self._target_bases()
+        node = self._node()
+        if node is None:
+            return []
+        return [node.base_object if isinstance(node, TreeObject) else node]
 
     def _bind_operand(self, index):
         """Привязка операндов бинарной операции"""
         # Операнды бинарной операции: у группы — на самом узле,
         # у листа — на base_object обёртки TreeObject
-        def target():
-            node = self._node()
-            if isinstance(node, TreeObject):
-                return node.base_object
-            return node
         def get():
-            ops = getattr(target(), "operands", None)
+            objs = self._operand_targets()
+            if not objs:
+                return None
+            ops = getattr(objs[0], "operands", None)
             return None if ops is None else (list(ops) + [0.0] * 4)[index]
         def set_(v):
-            t = target()
-            ops = list(getattr(t, "operands", [])) + [0.0] * 4
-            ops[index] = v
-            t.operands = ops[:4]
+            for obj in self._operand_targets():
+                ops = list(getattr(obj, "operands", [])) + [0.0] * 4
+                ops[index] = v
+                obj.operands = ops[:4]
         return Binding(get, set_, commit=self._commit)
+
+    def _unary_holders(self) -> list:
+        """Узлы с унарным модификатором: (узел, операнды, это группа)."""
+        if self._multi:
+            nodes = self._targets
+        else:
+            node = self._node()
+            nodes = [node] if node is not None else []
+
+        holders = []
+        for node in nodes:
+            if isinstance(node, GroupOperation):
+                holders.append((node, node.unary_operands, True))
+            elif isinstance(node, TreeObject) and node.unary_op is not None:
+                holders.append((node, node.unary_op.operands, False))
+        return holders
 
     def _bind_unary_operand(self, index):
         """Привязка операндов унарного модификатора"""
-        # Операнды унарного модификатора: у группы — unary_operands,
+        # Операнды унарной операции: у группы — unary_operands,
         # у листа — unary_op.operands
-        def target():
-            node = self._node()
-            if isinstance(node, GroupOperation):
-                return node.unary_operands
-            if isinstance(node, TreeObject) and node.unary_op is not None:
-                return node.unary_op.operands
-            return None
         def get():
-            ops = target()
-            return None if ops is None else (list(ops) + [0.0] * 4)[index]
+            holders = self._unary_holders()
+            if not holders:
+                return None
+            return (list(holders[0][1]) + [0.0] * 4)[index]
         def set_(v):
-            ops = target()
-            if ops is None:
-                return
-            ops = list(ops) + [0.0] * 4
-            ops[index] = v
-            node = self._node()
-            if isinstance(node, GroupOperation):
-                node.unary_operands = ops[:4]
-            else:
-                node.unary_op.operands = ops[:4]
+            for node, ops, is_group in self._unary_holders():
+                values = list(ops) + [0.0] * 4
+                values[index] = v
+                if is_group:
+                    node.unary_operands = values[:4]
+                else:
+                    node.unary_op.operands = values[:4]
         return Binding(get, set_, commit=self._commit)
 
     def _bind_leaf_unary_type(self):
         """Привязка типа унарного модификатора у листа."""
         # -1 = снять унарную операцию с листа
+        def nodes():
+            if self._multi:
+                return [node for node in self._targets if isinstance(node, TreeObject)]
+            node = self._node()
+            return [node] if isinstance(node, TreeObject) else []
         def get():
-            node = self._node()
-            if isinstance(node, TreeObject) and node.unary_op is not None:
-                return node.unary_op.op_type
-            return -1
+            objs = nodes()
+            if not objs:
+                return None
+            return objs[0].unary_op.op_type if objs[0].unary_op is not None else -1
         def set_(v):
-            node = self._node()
-            if not isinstance(node, TreeObject):
-                return
-            if v == -1:
-                node.unary_op = None
-            elif node.unary_op is not None:
-                node.unary_op.op_type = v
-            else:
-                node.unary_op = Operation(v)
+            for node in nodes():
+                if v == -1:
+                    node.unary_op = None
+                elif node.unary_op is not None:
+                    node.unary_op.op_type = v
+                else:
+                    node.unary_op = Operation(v)
         return Binding(get, set_, commit=self._commit)
+
+    def _bind_center_position(self, figures, commit):
+        """Позиция общего центра: правка сдвигает все фигуры на одну дельту."""
+        def get():
+            figs = figures()
+            if not figs:
+                return None
+            center = figures_center([fig.translation for fig in figs])
+            return [center.x(), center.y(), center.z()]
+        def set_(v):
+            figs = figures()
+            if not figs:
+                return
+            positions = [fig.translation for fig in figs]
+            delta = vec3(v[0], v[1], v[2]) - figures_center(positions)
+            for fig, pos in zip(figs, translate_figures(positions, delta)):
+                fig.translation = [pos.x(), pos.y(), pos.z()]
+        return Binding(get, set_, commit=commit)
+
+    def _bind_center_rotation(self, figures, commit):
+        """Вращение вокруг общего центра: поле показывает 0 и задаёт дельту."""
+        def get():
+            return [0.0, 0.0, 0.0] if figures() else None
+        def set_(v):
+            figs = figures()
+            if not figs:
+                return
+            positions = [fig.translation for fig in figs]
+            rotations = [fig.rotation for fig in figs]
+            new_positions, new_rotations = rotate_figures_around_point_euler(
+                positions, rotations, figures_center(positions), v)
+            for fig, pos, rot in zip(figs, new_positions, new_rotations):
+                fig.translation = [pos.x(), pos.y(), pos.z()]
+                fig.rotation = [rot.x(), rot.y(), rot.z()]
+        return Binding(get, set_, commit=commit)
+
+    def _build_transform_fields(self, figures, commit):
+        """Трансформации группы целей относительно общего центра.
+
+        Позиция — общий центр (запись сдвигает все фигуры на одну дельту),
+        вращение — дельта вокруг центра (поле всегда показывает 0),
+        масштаб и элонгация — абсолютное значение активной фигуры для всех.
+        """
+        self.form.add_header(localization.get_text("inspector_panel.build_figure_fields.transformations"))
+        self.form.add_vec3(localization.get_text("inspector_panel.build_figure_fields.position"),
+                           self._bind_center_position(figures, commit))
+        self.form.add_angle_vec3(localization.get_text("inspector_panel.build_figure_fields.rotation"),
+                                 self._bind_center_rotation(figures, commit))
+        self.form.add_vec3(localization.get_text("inspector_panel.build_figure_fields.elongation"),
+                           _MultiAttrBinding(figures, "elongation", commit=commit, transform=list))
+        self.form.add_float(localization.get_text("inspector_panel.build_figure_fields.scale"),
+                            _MultiAttrBinding(figures, "scale", commit=commit),
+                            minimum=0.001, maximum=1000.0, step=0.01)
 
     def _build_group_fields(self, node):
         """Сборка полей для группы операций."""
@@ -253,10 +476,17 @@ class InspectorPanel(QtWidgets.QScrollArea):
         unary_k.setEnabled(node.unary_op_type != -1)
         unary_field.changed.connect(lambda v: unary_k.setEnabled(v != -1))
 
-    def _build_figure_fields(self, node):
-        """Сборка полей для листа (TreeObject)"""
-        base = node.base_object if isinstance(node, TreeObject) else node
-        if base.figure is None:
+    def _build_figure_fields(self, node=None):
+        """Сборка полей листа; в мульти-режиме — для всех целей (активная — первая)."""
+        if self._multi:
+            bases = self._target_bases()
+            base = bases[0] if bases else None
+            has_figure = bool(self._target_figures())
+        else:
+            base = node.base_object if isinstance(node, TreeObject) else node
+            has_figure = base is not None and base.figure is not None
+
+        if not has_figure:
             self.form.add_widget(QtWidgets.QLabel(localization.get_text("inspector_panel.build_figure_fields.no_figure")))
             return
 
@@ -264,12 +494,16 @@ class InspectorPanel(QtWidgets.QScrollArea):
         sdf_types = self.controller.sdf_types()
         items = ([(t["name"], t["id"]) for t in sdf_types]
                  or [("Sphere", 0), ("Box", 1)])
-        self.form.add_combo(localization.get_text("inspector_panel.build_figure_fields.type"), items,
-                            self._bind_attr(self._figure, "type"))
+        self._track_mixed(
+            self.form.add_combo(localization.get_text("inspector_panel.build_figure_fields.type"), items,
+                                self._fig_attr("type")),
+            self._target_figures, "type")
 
         # Наложение листа — та же связка, что и у группы
-        op_field = self.form.add_combo(localization.get_text("inspector_panel.build_figure_fields.operation"), self._op_items(),
-                                       self._bind_attr(self._base, "op_type"))
+        op_field = self._track_mixed(
+            self.form.add_combo(localization.get_text("inspector_panel.build_figure_fields.operation"), self._op_items(),
+                                self._base_attr("op_type")),
+            self._target_bases, "op_type")
         smooth = self.form.add_float(localization.get_text("inspector_panel.build_figure_fields.radius_or_coeff"),
                                      self._bind_operand(2),
                                      minimum=-1000.0, maximum=1000.0, step=0.01)
@@ -277,37 +511,49 @@ class InspectorPanel(QtWidgets.QScrollArea):
         op_field.changed.connect(lambda v: smooth.setEnabled(v >= 3))
 
         # Унарная операция над SDF листа (round/shell)
-        if isinstance(node, TreeObject):
+        if self._multi or isinstance(node, TreeObject):
             unary_field = self.form.add_combo(
                 localization.get_text("inspector_panel.build_figure_fields.unary_op"), self._unary_items(),
                 self._bind_leaf_unary_type())
             unary_k = self.form.add_float(
                 localization.get_text("inspector_panel.build_figure_fields.unary_k"), self._bind_unary_operand(2),
                 minimum=-1000.0, maximum=1000.0, step=0.01)
-            unary_k.setEnabled(node.unary_op is not None)
+            unary_k.setEnabled(self._leaf_unary_enabled(node))
             unary_field.changed.connect(lambda v: unary_k.setEnabled(v != -1))
 
         # Материал
-        self._mat_field = self.form.add_combo(
-            localization.get_text("inspector_panel.build_figure_fields.material"), self._material_items(),
-            self._bind_attr(self._figure, "material_id"))
+        self._mat_field = self._track_mixed(
+            self.form.add_combo(
+                localization.get_text("inspector_panel.build_figure_fields.material"), self._material_items(),
+                self._fig_attr("material_id")),
+            self._target_figures, "material_id")
 
         # Цвет
-        self.form.add_color(localization.get_text("inspector_panel.build_figure_fields.albedo"), self._bind_attr(self._figure, "albedo",
-                                                     transform=list), krita=True)
+        self._track_mixed(
+            self.form.add_color(localization.get_text("inspector_panel.build_figure_fields.albedo"),
+                                self._fig_attr("albedo", transform=list), krita=True),
+            self._target_figures, "albedo")
 
         # Трансформации
-        self.form.add_header(localization.get_text("inspector_panel.build_figure_fields.transformations"))
-        self.form.add_vec3(localization.get_text("inspector_panel.build_figure_fields.position"),   self._bind_attr(self._figure, "translation", transform=list))
-        self.form.add_angle_vec3(localization.get_text("inspector_panel.build_figure_fields.rotation"),  self._bind_attr(self._figure, "rotation",    transform=list))
-        self.form.add_vec3(localization.get_text("inspector_panel.build_figure_fields.elongation"), self._bind_attr(self._figure, "elongation",  transform=list))
-        self.form.add_float(localization.get_text("inspector_panel.build_figure_fields.scale"),  self._bind_attr(self._figure, "scale"),
-                            minimum=0.001, maximum=1000.0, step=0.01)
+        if self._multi:
+            self._build_transform_fields(self._target_figures, self._commit)
+        else:
+            self.form.add_header(localization.get_text("inspector_panel.build_figure_fields.transformations"))
+            self.form.add_vec3(localization.get_text("inspector_panel.build_figure_fields.position"),   self._fig_attr("translation", transform=list))
+            self.form.add_angle_vec3(localization.get_text("inspector_panel.build_figure_fields.rotation"),  self._fig_attr("rotation",    transform=list))
+            self.form.add_vec3(localization.get_text("inspector_panel.build_figure_fields.elongation"), self._fig_attr("elongation",  transform=list))
+            self.form.add_float(localization.get_text("inspector_panel.build_figure_fields.scale"),  self._fig_attr("scale"),
+                                minimum=0.001, maximum=1000.0, step=0.01)
 
         # Текстуры
         self.form.add_header(localization.get_text("inspector_panel.build_figure_fields.textures"))
-        self.form.add_widget(TextureSlotsWidget(
-            self.params, self.controller, base, commit=self._commit))
+        if self._multi:
+            self.form.add_widget(TextureSlotsWidget(
+                self.params, self.controller, base, commit=self._commit,
+                targets=self._target_bases))
+        else:
+            self.form.add_widget(TextureSlotsWidget(
+                self.params, self.controller, base, commit=self._commit))
 
     #endregion
 
@@ -332,13 +578,29 @@ class InspectorPanel(QtWidgets.QScrollArea):
         return base.figure if base is not None else None
 
     def _commit(self):
-        """Сохранить изменения в выделенном узле через контроллер."""
-        node = self._node()
-        if node is not None:
-            self.controller.commit_node(node)
+        """Сохранить изменения в выделенных узлах через контроллер."""
+        if self._multi:
+            self.controller.commit_nodes(self._targets)
+        else:
+            node = self._node()
+            if node is not None:
+                self.controller.commit_node(node)
+        self._refresh_mixed_tooltips()
 
     def _bind_attr(self, target, attr, **kw):
         """Привязка атрибута объекта к полю формы."""
         return AttrBinding(target, attr, commit=self._commit, **kw)
+
+    def _fig_attr(self, attr, **kw):
+        """Атрибут фигуры: одиночный режим — provider, мульти — все цели."""
+        if self._multi:
+            return _MultiAttrBinding(self._target_figures, attr, commit=self._commit, **kw)
+        return self._bind_attr(self._figure, attr, **kw)
+
+    def _base_attr(self, attr, **kw):
+        """Атрибут базовой операции листа."""
+        if self._multi:
+            return _MultiAttrBinding(self._target_bases, attr, commit=self._commit, **kw)
+        return self._bind_attr(self._base, attr, **kw)
 
     #endregion

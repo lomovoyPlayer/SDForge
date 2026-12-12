@@ -1,21 +1,23 @@
 import hashlib
 import json
 import re
-from typing import Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ...config import log_debug
 from ... import localization
+
+SDFEntry = Union[str, Tuple[str, Optional[str]], Dict[str, Optional[str]]]
 
 
 class SDFShaderManager:
     """
     Собирает итоговый фрагментный шейдер из базового кода и словаря SDF-фигур.
 
-    Словарь SDF-фигур имеет вид {имя_фигуры: glsl_код}, например:
-        {
-            "sphere": "return length(p) - 1.0;",
-            "torus":  "...",
-        }
+    Словарь SDF-фигур совместим со старым форматом {имя_фигуры: glsl_код},
+    а также поддерживает опциональную аналитическую нормаль для calcNormalBase:
+        - "sphere": "return length(p) - 1.0;"
+        - "sphere": ("return length(p) - 1.0;", "return normalize(p);")
+        - "sphere": {"sdf": "return length(p) - 1.0;", "normal": "return normalize(p);"}
 
     Так как GLSL-функция evalSDF использует целочисленный sdfType,
     менеджер нумерует фигуры по порядку их следования в словаре
@@ -23,13 +25,23 @@ class SDFShaderManager:
     Соответствие имя -> номер доступно через get_sdf_index() / name_to_index.
     """
 
-    def __init__(self, base_shader: str, fast_render_code: str = ""):
+    def __init__(
+        self,
+        base_shader: str,
+        fast_render_code: str = "",
+        use_analytic_normals: bool = True,
+        normal_dict: Optional[Dict[str, str]] = None,
+    ):
         self.base_shader = base_shader
         self.fast_render_code = fast_render_code
+        self.use_analytic_normals = bool(use_analytic_normals)
         self.last_hash = None
         self.cached_shader = None
 
-        self.current_sdf_dict = self.get_default_sdfs()
+        self.current_sdf_dict: Dict[str, str] = self.get_default_sdfs()
+        self.current_normal_dict: Dict[str, str] = (
+            dict(normal_dict) if normal_dict is not None else self.get_default_normals()
+        )
         self.name_to_index: Dict[str, int] = {}
         self._rebuild_index(self.current_sdf_dict)
 
@@ -44,7 +56,7 @@ class SDFShaderManager:
     def get_sdf_index(self, name: str) -> int:
         """Возвращает целочисленный sdfType для фигуры по её названию."""
         if name not in self.name_to_index:
-            raise KeyError(localization.get_text("shader_builder.sdf_shader_manager.get_sdf_index.error.unknown_figure", 
+            raise KeyError(localization.get_text("shader_builder.sdf_shader_manager.get_sdf_index.error.unknown_figure",
                                                  name=name, available=list(self.name_to_index.keys())))
         return self.name_to_index[name]
 
@@ -54,32 +66,13 @@ class SDFShaderManager:
 
     #endregion
     # ------------------------------------------------------------------
-    # Словарь фигур по умолчанию
+    # Словарь фигур и аналитических нормалей по умолчанию
     # ------------------------------------------------------------------
     #region
     @staticmethod
     def get_default_sdfs() -> Dict[str, str]:
         """
-        Возвращает словарь SDF-фигур с именованными ключами.
-
-        Принцип отбора: это фигуры, которые НЕЛЬЗЯ получить из других
-        бинарными/унарными операциями над дистанцией (union, subtract,
-        intersect, round, shell, smooth/chamfer-варианты) или вытягиванием
-        (elongation). Каждая из них требует собственной формулы дистанции:
-
-          - sphere, box, octahedron — атомарные примитивы (базис CSG,
-            сами не выводимы);
-          - torus         — продукт вращения окружности, вне CSG-алгебры;
-          - cylinder      — elongation сферы даёт капсулу, а не цилиндр
-                            с плоскими торцами;
-          - cone          — не выражается через CSG над сферой/боксом;
-          - ellipsoid     — масштабирование пространства даёт лишь грубую
-                            оценку дистанции, нужна собственная формула;
-          - hemisphere    — полусфера, не получить через CSG/elongation;
-          - hex_prism, star_prism, cross_prism, tri_prism — вытягивание
-                            2D-профилей, не получить из других примитивов;
-          - mandelbulb    — фрактал (Escape-Time оценка дистанции);
-          - tesseract     — 4D-гиперкуб, недостижим в 3D-CSG.
+        Возвращает словарь SDF-фигур с именованными ключами (совместимый формат {name: glsl_code}).
         """
         return {
     # --- Атомарные примитивы ---
@@ -425,35 +418,132 @@ vec4 q = abs(p4) - vec4(0.85);
 float d = length(max(q, 0.0)) + min(max(q.x, max(q.y, max(q.z, q.w))), 0.0);
 return d - 0.05;  // лёгкое скругление рёбер — приятнее под светом""",
 }
+
+    @staticmethod
+    def get_default_normals() -> Dict[str, str]:
+        """
+        Опциональные аналитические нормали для предустановленных фигур.
+        Вставляются в начало calcNormalBase; для отсутствующих ключей
+        автоматически работает fallback на 4-точечные конечные разности.
+        """
+        return {
+            "sphere": """return normalize(p);""",
+
+            "box": """vec3 q = abs(p) - vec3(1.0);
+vec3 s = sign(p);
+vec3 g = max(q, 0.0);
+if (dot(g, g) > 0.0) return normalize(s * g);
+return (q.x > q.y && q.x > q.z) ? vec3(s.x, 0.0, 0.0) :
+       (q.y > q.z)              ? vec3(0.0, s.y, 0.0) :
+                                  vec3(0.0, 0.0, s.z);""",
+
+            "octahedron": """return normalize(sign(p));""",
+
+            "torus": """float rxz = length(p.xz);
+vec2 dirXZ = (rxz > 1e-6) ? (p.xz / rxz) : vec2(1.0, 0.0);
+vec3 ringPt = vec3(dirXZ * 0.75, 0.0).xzy;
+return normalize(p - ringPt);""",
+
+            "cylinder": """float rxz = length(p.xz);
+vec2 d = abs(vec2(rxz, p.y)) - vec2(1.0, 1.0);
+vec2 g = max(d, 0.0);
+vec2 dirXZ = (rxz > 1e-6) ? (p.xz / rxz) : vec2(1.0, 0.0);
+if (dot(g, g) > 0.0) return normalize(vec3(dirXZ * g.x, sign(p.y) * g.y));
+return (d.x > d.y) ? vec3(dirXZ, 0.0) : vec3(0.0, sign(p.y), 0.0);""",
+
+            "ellipsoid": """vec3 r = vec3(1.0, 0.6, 0.4);
+return normalize(p / (r * r));""",
+
+            "hemisphere": """float dSph = length(p) - 1.0;
+return (dSph >= -p.y) ? normalize(p) : vec3(0.0, -1.0, 0.0);""",
+        }
     #endregion
-    
-    #endregion
+
     # ------------------------------------------------------------------
     # Обновление и сборка шейдера
     # ------------------------------------------------------------------
     #region
-    def update_shader(self, sdf_dict: Optional[Dict[str, str]] = None) -> Tuple[bool, str]:
+    @staticmethod
+    def _unpack_sdf_dict(
+        sdf_dict: Dict[str, SDFEntry],
+        base_normals: Dict[str, str],
+    ) -> Tuple[Dict[str, str], Dict[str, str]]:
         """
-        Обновляет и возвращает шейдер, если словарь функций изменился.
+        Принимает словарь в старом или расширенном формате и разделяет его
+        на {name: sdf_code} и {name: normal_code}.
+        """
+        pure_sdfs: Dict[str, str] = {}
+        merged_normals: Dict[str, str] = dict(base_normals)
+        for name, entry in sdf_dict.items():
+            if isinstance(entry, str):
+                pure_sdfs[name] = entry
+            elif isinstance(entry, tuple) and len(entry) == 2:
+                sdf_code, norm_code = entry
+                pure_sdfs[name] = sdf_code
+                if norm_code is None:
+                    merged_normals.pop(name, None)
+                else:
+                    merged_normals[name] = norm_code
+            elif isinstance(entry, dict) and "sdf" in entry:
+                pure_sdfs[name] = entry["sdf"]  # type: ignore[assignment]
+                if "normal" in entry:
+                    if entry["normal"] is None:
+                        merged_normals.pop(name, None)
+                    else:
+                        merged_normals[name] = entry["normal"]  # type: ignore[assignment]
+            else:
+                raise ValueError(
+                    localization.get_text(
+                        "shader_builder.sdf_shader_manager._validate_sdf_dict.error.invalid_code",
+                        name=name,
+                    )
+                )
+        return pure_sdfs, merged_normals
+
+    def update_shader(
+        self,
+        sdf_dict: Optional[Dict[str, SDFEntry]] = None,
+        normal_dict: Optional[Dict[str, str]] = None,
+        use_analytic_normals: Optional[bool] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Обновляет и возвращает шейдер, если словарь функций или нормалей изменился.
         Возвращает (Изменился_ли_шейдер, Итоговый_код_шейдера).
         """
-        if sdf_dict is not None:
-            self._validate_sdf_dict(sdf_dict)
-            self.current_sdf_dict = sdf_dict
-            self._rebuild_index(sdf_dict)
+        if use_analytic_normals is not None:
+            self.use_analytic_normals = bool(use_analytic_normals)
 
+        if normal_dict is not None:
+            self._validate_normal_dict(normal_dict)
+            self.current_normal_dict = dict(normal_dict)
+
+        if sdf_dict is not None:
+            pure_sdfs, merged_normals = self._unpack_sdf_dict(sdf_dict, self.current_normal_dict)
+            self._validate_sdf_dict(pure_sdfs)
+            self._validate_normal_dict(merged_normals)
+            self.current_sdf_dict = pure_sdfs
+            self.current_normal_dict = merged_normals
+            self._rebuild_index(pure_sdfs)
+
+        active_normals = (
+            {k: self.current_normal_dict[k] for k in self.current_sdf_dict if k in self.current_normal_dict}
+            if self.use_analytic_normals
+            else {}
+        )
         state = {
             "sdf": self.current_sdf_dict,
-            "fast_code": self.fast_render_code
+            "normals": active_normals,
+            "use_analytic_normals": self.use_analytic_normals,
+            "fast_code": self.fast_render_code,
         }
         state_str = json.dumps(state, sort_keys=True, ensure_ascii=False)
-        current_hash = hashlib.md5(state_str.encode('utf-8')).hexdigest()
+        current_hash = hashlib.md5(state_str.encode("utf-8")).hexdigest()
 
         if current_hash == self.last_hash and self.cached_shader:
             return False, self.cached_shader
 
         self.last_hash = current_hash
-        self.cached_shader = self._build_shader(self.current_sdf_dict)
+        self.cached_shader = self._build_shader(self.current_sdf_dict, active_normals)
 
         return True, self.cached_shader
 
@@ -467,10 +557,31 @@ return d - 0.05;  // лёгкое скругление рёбер — прият
             if not isinstance(code, str) or "return" not in code:
                 raise ValueError(localization.get_text("shader_builder.sdf_shader_manager._validate_sdf_dict.error.invalid_code", name=name))
 
-    def _build_shader(self, sdf_dict: Dict[str, str]) -> str:
+    @staticmethod
+    def _validate_normal_dict(normal_dict: Dict[str, str]) -> None:
+        """Проверяет, что каждая аналитическая нормаль — непустая GLSL-строка с return."""
+        for name, code in normal_dict.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(localization.get_text("shader_builder.sdf_shader_manager._validate_sdf_dict.error.invalid_name", name=name))
+            if not isinstance(code, str) or "return" not in code:
+                raise ValueError(localization.get_text("shader_builder.sdf_shader_manager._validate_sdf_dict.error.invalid_code", name=name))
+
+    def _build_analytic_normal_switch(self, active_normals: Dict[str, str]) -> str:
+        if not active_normals:
+            return ""
+        lines = ["    switch(sdfType) {"]
+        for name, code in active_normals.items():
+            sdf_type = self.name_to_index[name]
+            lines.append(f"    case {sdf_type}: {{ // {name}")
+            indented = "\n".join(f"        {line}" for line in code.strip().split("\n"))
+            lines.append(indented)
+            lines.append("    }")
+        lines.append("    default: break;")
+        lines.append("    }")
+        return "\n".join(lines) + "\n"
+
+    def _build_shader(self, sdf_dict: Dict[str, str], active_normals: Dict[str, str]) -> str:
         # 1. Генерируем тело функции evalSDF.
-        #    Числовые case-метки берём из name_to_index (порядок словаря),
-        #    имя оставляем в комментарии для читаемости сгенерированного кода.
         eval_sdf_lines = [
             "float evalSDF(vec3 p, int sdfType, int paramsStart) {",
             "    switch(sdfType) {"
@@ -494,19 +605,32 @@ return d - 0.05;  // лёгкое скругление рёбер — прият
         result_shader = self.base_shader
 
         # 2. Заменяем предварительное объявление на полноценную функцию
-        # Ищем строку: float evalSDF(vec3 p, int sdfType, int paramsStart);
         declaration_pattern = (
             r'float\s+evalSDF\s*\(\s*vec3\s+p\s*,\s*int\s+sdfType\s*,'
             r'\s*int\s+paramsStart\s*\)\s*;'
         )
 
         if re.search(declaration_pattern, result_shader):
-            result_shader = re.sub(declaration_pattern, new_eval_sdf, result_shader)
+            result_shader = re.sub(declaration_pattern, lambda _m: new_eval_sdf, result_shader, count=1)
         else:
-            # Если объявления вдруг нет, добавляем в конец файла
             result_shader += f"\n\n{new_eval_sdf}\n"
 
-        # 3. Подставляем fast_render_code
+        # 3. Опционально вставляем switch аналитических нормалей в начало calcNormalBase
+        if active_normals:
+            normal_switch = self._build_analytic_normal_switch(active_normals)
+            calc_normal_pattern = (
+                r'(vec3\s+calcNormalBase\s*\(\s*vec3\s+p\s*,\s*int\s+sdfType\s*,'
+                r'\s*int\s+paramsStart\s*\)\s*\{\s*\n?)'
+            )
+            if re.search(calc_normal_pattern, result_shader):
+                result_shader = re.sub(
+                    calc_normal_pattern,
+                    lambda m: m.group(1) + normal_switch,
+                    result_shader,
+                    count=1,
+                )
+
+        # 4. Подставляем fast_render_code
         placeholder = "// ___FAST_RENDER_CODE___"
         if self.fast_render_code:
             if placeholder in result_shader:
@@ -517,16 +641,3 @@ return d - 0.05;  // лёгкое скругление рёбер — прият
         return result_shader
 
     #endregion
-
-# Пример использования:
-# manager = SDFShaderManager(base_shader=код_из_файла)
-# is_updated, shader_code = manager.update_shader()
-#
-# # Целочисленный sdfType для ноды сцены теперь берём по имени:
-# node.figureType = manager.get_sdf_index("torus")
-#
-# # Свой набор фигур (ключи — названия, порядок задаёт нумерацию):
-# manager.update_shader({
-#     "sphere": "return length(p) - 1.0;",
-#     "torus":  "vec2 q = vec2(length(p.xz) - 1.0, p.y); return length(q) - 0.25;",
-# })

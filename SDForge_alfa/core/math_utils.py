@@ -254,6 +254,22 @@ def quat_to_euler_vec(q):
     p, y, r = quat_to_euler(q)
     return QVector3D(p, y, r)
 
+def figure_euler_to_quat(rotation):
+    """Euler фигуры → кватернион в конвенции шейдера.
+
+    Шейдер вращает объект через rotate3D (mat2 * vec2, то есть по часовой
+    стрелке), а камеру — через vec2 * mat2. Поэтому ориентация объекта в
+    мире равна Rz(-z)·Ry(-y)·Rx(-x): углы инвертируются относительно
+    euler_to_quat. Без этого фигура на экране вращается в обратную сторону.
+    """
+    rotation = _to_vec3(rotation)
+    return euler_to_quat(-rotation.x(), -rotation.y(), -rotation.z())
+
+def figure_quat_to_euler(q):
+    """Кватернион → Euler фигуры в конвенции шейдера (обратно к figure_euler_to_quat)."""
+    pitch, yaw, roll = quat_to_euler(q)
+    return QVector3D(-pitch, -yaw, -roll)
+
 #endregion
 # ══════════════════════════════════════════════════════════════
 #  МАТРИЦЫ ДЛЯ ШЕЙДЕРОВ / OPENGL
@@ -511,9 +527,9 @@ def rotate_figures_around_point(positions, rotations, center, delta_quat):
     dq = quat_normalize(delta_quat)
     new_rotations = []
     for r in rotations:
-        q = euler_vec_to_quat(r)
+        q = figure_euler_to_quat(r)
         new_q = quat_normalize(quat_mul(dq, q))
-        new_rotations.append(quat_to_euler_vec(new_q))
+        new_rotations.append(figure_quat_to_euler(new_q))
 
     return new_positions, new_rotations
 
@@ -969,7 +985,12 @@ def drag_to_figures_rotation(total_dx, total_dy,
                              drag_camera_rotation,
                              start_positions, start_rotations,
                              sensitivity=0.005, center=None):
-    """Поворот группы фигур от начала drag вокруг общего центра.
+    """Поворот группы фигур от начала drag вокруг общего центра («схватить и потянуть»).
+
+    Ось вращения перпендикулярна движению мыши:
+        axis = up * total_dx + right * total_dy
+    угол пропорционален длине drag. Передняя грань объекта идёт за курсором,
+    а результат не зависит от порядка осей.
 
     ВАЖНО:
     - total_dx / total_dy считаются от точки нажатия мыши
@@ -989,9 +1010,12 @@ def drag_to_figures_rotation(total_dx, total_dy,
 
     right, up, _ = camera_basis_vectors(drag_camera_rotation)
 
-    rot_vertical = axis_angle_to_quat(up, total_dx * sensitivity)
-    rot_horizontal = axis_angle_to_quat(right, -total_dy * sensitivity)
-    delta_world = quat_mul(rot_vertical, rot_horizontal)
+    axis = _vec3_add(
+        _vec3_scale(up, float(total_dx)),
+        _vec3_scale(right, float(total_dy)),
+    )
+    angle = math.hypot(float(total_dx), float(total_dy)) * sensitivity
+    delta_world = axis_angle_to_quat(axis, angle)
 
     return rotate_figures_around_point(
         start_positions, start_rotations, center, delta_world

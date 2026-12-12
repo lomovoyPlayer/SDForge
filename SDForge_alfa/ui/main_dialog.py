@@ -97,6 +97,7 @@ class SDForgeDialog(QtWidgets.QDialog):
         self.render_previewer.set_sdf_dict(
             self.controller.repo.sdf_dict_for_shader()
         )
+        self.render_previewer.pick_resolved.connect(self.controller.select_operation_index)
             # endregion
 
             # region --- Правая колонка: инспектор и настройки рендера --- #

@@ -57,6 +57,14 @@ QUALITY_SPECS = [
     
 ]
 
+OUTLINE_SPECS = [
+    FieldSpec("bool", localization.get_text("render_settings_panel.outline.fields_specs.outline_enabled"), "outline_enabled"),
+    FieldSpec("color", localization.get_text("render_settings_panel.outline.fields_specs.outline_color"), "outline_color"),
+    FieldSpec("int", localization.get_text("render_settings_panel.outline.fields_specs.outline_thickness"), "outline_thickness",
+              minimum=1, maximum=8, step=1),
+    FieldSpec("bool", localization.get_text("render_settings_panel.outline.fields_specs.outline_invert"), "outline_invert"),
+]
+
 class RenderSettingsPanel(QtWidgets.QWidget):
     def __init__(self, params:"RenderPreviewParams", controller: "SceneController", parent=None):
         super().__init__(parent)
@@ -98,6 +106,12 @@ class RenderSettingsPanel(QtWidgets.QWidget):
         self.quality_form.add_specs(QUALITY_SPECS, target=params, commit=params.emit_changed)
         layout.addWidget(self.quality_form)
 
+        # --- Обводка выделенного --- #
+        self.outline_form = Form(self)
+        self.outline_form.add_header(localization.get_text("render_settings_panel.outline.header"))
+        self.outline_form.add_specs(OUTLINE_SPECS, target=params, commit=params.emit_changed)
+        layout.addWidget(self.outline_form)
+
         self.rebuild()
         controller.tree_loaded.connect(lambda _id: self.rebuild())
 
@@ -107,3 +121,4 @@ class RenderSettingsPanel(QtWidgets.QWidget):
         self.background_form.refresh()
         self.ambient_form.refresh()
         self.quality_form.refresh()
+        self.outline_form.refresh()

@@ -1,6 +1,7 @@
 from krita import Krita, Extension
 
 from .config import log_debug
+from .core.database.db import get_connection
 from .ui.main_dialog import SDForgeDialog
 
 from . import localization
@@ -13,7 +14,11 @@ class SDForgeExtension(Extension):
         self.dlg = None
 
     def setup(self):
-        pass
+        # БД открываем до первого показа окна, чтобы миграции не попадали в открытие диалога.
+        try:
+            get_connection()
+        except Exception as e:
+            log_debug(localization.get_text("main.setup.db_connect.error.log_debug", error=str(e)))
 
     def createActions(self, window):
         action = window.createAction("sdforge_action", "SDForge", "tools/scripts")

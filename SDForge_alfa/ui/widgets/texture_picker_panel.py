@@ -586,9 +586,11 @@ class _SlotAdapter:
     # Редактируемые параметры слота; original_size задаётся пробой при выборе
     _KEYS = ("offset", "rotation", "tiling_scale", "depth_scale")
 
-    def __init__(self, slots: Callable[[], Dict[str, Any]], slot: str):
+    def __init__(self, slots: Callable[[], Dict[str, Any]], slot: str,
+                 all_slots: Optional[Callable[[], list]] = None):
         object.__setattr__(self, "_slots", slots)
         object.__setattr__(self, "_slot", slot)
+        object.__setattr__(self, "_all_slots", all_slots)
         cls = FigureHeightmap if slot == "height" else FigureTexture
         probe = cls()
         defaults = {}
@@ -603,6 +605,14 @@ class _SlotAdapter:
         payload = self._slots().get(self._slot)
         return payload if payload and payload.get("file") else None
 
+    def _payloads(self) -> list:
+        """Payload'ы слота во всех целях (активная — первой)."""
+        if self._all_slots is None:
+            payload = self._payload()
+            return [payload] if payload is not None else []
+        return [payload for payload in (slots.get(self._slot) for slots in self._all_slots())
+                if payload and payload.get("file")]
+
     def __getattr__(self, name: str) -> Any:
         if name in self._KEYS:
             payload = self._payload()
@@ -614,8 +624,7 @@ class _SlotAdapter:
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name in self._KEYS:
-            payload = self._payload()
-            if payload is not None:
+            for payload in self._payloads():
                 payload[name] = value
         else:
             object.__setattr__(self, name, value)
@@ -634,6 +643,7 @@ class TextureSlotsWidget(QtWidgets.QWidget):
 
     def __init__(self, params: "RenderPreviewParams", controller: "SceneController", node, commit: Callable[[], None],
                  picker_factory: Optional[Callable[[str], None]] = None,
+                 targets: Optional[Callable[[], list]] = None,
                  parent=None):
         super().__init__(parent)
         self.params = params
@@ -643,6 +653,8 @@ class TextureSlotsWidget(QtWidgets.QWidget):
         # picker_factory(slot_name) открывает TexturePickerDialog;
         # если None — создаём диалог сами
         self._picker_factory = picker_factory
+        # targets() -> список базовых Operation для правки; None — только node
+        self._targets = targets
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -691,7 +703,8 @@ class TextureSlotsWidget(QtWidgets.QWidget):
         params_form = Form(box)
         specs = _SLOT_SPECS + (_HEIGHT_SPECS if slot == "height" else [])
         fields = params_form.add_specs(
-            specs, target=_SlotAdapter(self._slots, slot),
+            specs, target=_SlotAdapter(self._slots, slot,
+                                       self._all_slots if self._targets is not None else None),
             commit=self.commit)
         fields[0].setToolTip(localization.get_text("texture_picker_panel._build_slot_row.offset.tooltip"))
         rows.addRow(params_form)
@@ -713,6 +726,31 @@ class TextureSlotsWidget(QtWidgets.QWidget):
             fig.texture_slots = {}
         return fig.texture_slots
 
+    def _all_nodes(self) -> list:
+        """Базовые операции всех целей; без targets — только активный узел."""
+        if self._targets is None:
+            return [self.node]
+        return [node for node in (self._targets() or ()) if node is not None]
+
+    def _all_slots(self) -> list:
+        """Словари слотов всех целей (активная — первой)."""
+        result = []
+        for node in self._all_nodes():
+            fig = node.figure if node is not None else None
+            if fig is None:
+                continue
+            if not hasattr(fig, "texture_slots") or fig.texture_slots is None:
+                fig.texture_slots = {}
+            result.append(fig.texture_slots)
+        return result
+
+    def _mixed_tooltip(self, slot: str) -> str:
+        """Подсказка, если слоты целей не совпадают между собой."""
+        if self._targets is None:
+            return ""
+        files = {slots.get(slot, {}).get("file") for slots in self._all_slots()}
+        return localization.get_text("texture_picker_panel.mixed_slots") if len(files) > 1 else ""
+
     def reload(self) -> None:
         """Перечитывает слоты фигуры в виджеты (без коммита)."""
         slots = self._slots()
@@ -722,6 +760,7 @@ class TextureSlotsWidget(QtWidgets.QWidget):
 
             row["name"].setText(
                 os.path.basename(filename) if filename else "—")
+            row["name"].setToolTip(self._mixed_tooltip(slot))
             self._fill_thumb(row["thumb"], filename)
 
             # Сверка полей с payload; у пустого слота адаптер даёт None —
@@ -753,9 +792,13 @@ class TextureSlotsWidget(QtWidgets.QWidget):
     # ------------------------------------------------------------------
     #region
     def _clear_slot(self, slot: str) -> None:
-        slots = self._slots()
-        if slot in slots:
-            slots.pop(slot)
+        if self._targets is None:
+            slots = self._slots()
+            if slot in slots:
+                slots.pop(slot)
+        else:
+            for slots in self._all_slots():
+                slots.pop(slot, None)
         self.reload()
         self.commit()
 
@@ -770,16 +813,18 @@ class TextureSlotsWidget(QtWidgets.QWidget):
         )
 
         def _apply(payload: Dict[str, Any], s=slot):
-            slots = self._slots()
-            if payload:
-                # Сохраняем уже настроенные параметры слота, если были
-                old = slots.get(s) or {}
-                for key in ("offset", "rotation", "tilingscale", "depthscale"):
-                    if key in old and key not in payload:
-                        payload[key] = old[key]
-                slots[s] = payload
-            else:
-                slots.pop(s, None)
+            slots_list = [self._slots()] if self._targets is None else self._all_slots()
+            for slots in slots_list:
+                if payload:
+                    # Сохраняем уже настроенные параметры слота, если были
+                    merged = dict(payload)
+                    old = slots.get(s) or {}
+                    for key in ("offset", "rotation", "tilingscale", "depthscale"):
+                        if key in old and key not in merged:
+                            merged[key] = old[key]
+                    slots[s] = merged
+                else:
+                    slots.pop(s, None)
             self.reload()
             self.commit()
 

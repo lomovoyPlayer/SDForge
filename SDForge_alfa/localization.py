@@ -59,6 +59,7 @@ L_RU: dict[str, str] = {
 
 #region renderer_mgl
 "renderer_mgl.init.complete.log_debug": "SDForge.renderer: инициализация завершена",
+"renderer_mgl._stage_preview_pick.read_failed.error.log_debug": "SDForge.renderer: не удалось прочитать буфер id для пика: {error}",
 "renderer_mgl.set_test_shader_mode.changed.log_debug": "SDForge.renderer: set_test_shader_mode enabled={enabled}",
 "renderer_mgl._prepare_fragment_shader.using_test_shader.log_debug": "SDForge.renderer: вместо шейдера сцены используется ТЕСТОВЫЙ, orig_len={orig_len} test_len={test_len}",
 "renderer_mgl._ensure_context.created.log_debug": "SDForge.renderer: контекст создан, version_code={version_code}",
@@ -183,6 +184,10 @@ L_RU: dict[str, str] = {
 "inspector_panel.header": "Инспектор",
 "inspector_panel.no_selection": "Ничего не выбрано",
 "inspector_panel.node_name": "Имя:",
+"inspector_panel.selected_count": "Выбрано: {count}",
+"inspector_panel.multi_hint": "Значения активного объекта; правка — всем выделенным",
+"inspector_panel.group_hint": "Для правки группы выберите конкретную группу",
+"inspector_panel.mixed_values": "Значения различаются",
 "inspector_panel.build_group_fields.operation": "Операция:",
 "inspector_panel.build_group_fields.radius_or_coeff": "Параметр (k/r):",
 "inspector_panel.build_group_fields.modifier": "Модификатор:",
@@ -278,6 +283,12 @@ L_RU: dict[str, str] = {
 "render_settings_panel.quality.fields_specs.area_ray_count": "Дополнительные лучи к источникам света(<3 считается как 0):",
 "render_settings_panel.quality.fields_specs.top_light_count": "Top-k выборка источников для доп лучей:",
 
+"render_settings_panel.outline.header": "Обводка выделенных объектов",
+"render_settings_panel.outline.fields_specs.outline_enabled": "Показывать обводку",
+"render_settings_panel.outline.fields_specs.outline_color": "Цвет обводки:",
+"render_settings_panel.outline.fields_specs.outline_thickness": "Толщина (пикс):",
+"render_settings_panel.outline.fields_specs.outline_invert": "Инвертировать вместо цвета",
+
 #endregion
 
 #region scene tree panel
@@ -312,6 +323,7 @@ L_RU: dict[str, str] = {
 "texture_picker_panel.slot_titles.albedo": "Альбедо",
 "texture_picker_panel.slot_titles.normal": "Нормали",
 "texture_picker_panel.slot_titles.height": "Высота",
+"texture_picker_panel.mixed_slots": "Слоты выделенных объектов различаются",
 
 "texture_picker_panel.init.window_title": "Текстуры — {slot_title}",
 "texture_picker_panel.init.search.placeholder": "Поиск по имени…",
@@ -365,6 +377,7 @@ L_RU: dict[str, str] = {
 "render_previewer._paint_loading_splash.shader_failed.title": "Шейдер не скомпилировался",
 "render_previewer._paint_loading_splash.shader_failed.hint": "Исправьте шейдер — превью пересоберётся само",
 "render_previewer._paint_loading_splash.loading": "Загрузка шейдеров{dots}",
+"render_previewer._warmup_then_initialize.failed.log_debug": "SDForge.previewer: не удалось запустить прогрев перед пересборкой шейдера: {error}",
 #endregion
 
 #region scene_controller
@@ -416,6 +429,11 @@ L_RU: dict[str, str] = {
 
 #region main
 "main.init.log_debug": "SDForge успешно запущен",
+"main.setup.db_connect.error.log_debug": "SDForge.main: не удалось подключиться к БД при запуске: {error}",
+"main.setup.shader_warmup.started.log_debug": "SDForge.main: прогрев шейдеров запущен",
+"main.setup.shader_warmup.finished.log_debug": "SDForge.main: прогрев шейдеров завершён, ok={ok}, error={error}",
+"main.setup.shader_warmup.failed.log_debug": "SDForge.main: не удалось запустить прогрев шейдеров: {error}",
+"main.setup.shader_warmup.no_sdf_dict.log_debug": "SDForge.main: не удалось получить SDF-типы для прогрева: {error}",
 
 #endregion
 
@@ -465,6 +483,7 @@ L_EN: dict[str, str] = {
 
 #region renderer_mgl
 "renderer_mgl.init.complete.log_debug": "SDForge.renderer: init complete",
+"renderer_mgl._stage_preview_pick.read_failed.error.log_debug": "SDForge.renderer: failed to read the id buffer for pick: {error}",
 "renderer_mgl.set_test_shader_mode.changed.log_debug": "SDForge.renderer: set_test_shader_mode enabled={enabled}",
 "renderer_mgl._prepare_fragment_shader.using_test_shader.log_debug": "SDForge.renderer: using TEST fragment shader instead of scene shader, orig_len={orig_len} test_len={test_len}",
 "renderer_mgl._ensure_context.created.log_debug": "SDForge.renderer: context created, version_code={version_code}",
@@ -589,6 +608,10 @@ L_EN: dict[str, str] = {
 "inspector_panel.header": "Inspector",
 "inspector_panel.no_selection": "Nothing selected",
 "inspector_panel.node_name": "Name:",
+"inspector_panel.selected_count": "Selected: {count}",
+"inspector_panel.multi_hint": "Active object's values; edits apply to all selected",
+"inspector_panel.group_hint": "To edit a group, select that specific group",
+"inspector_panel.mixed_values": "Values differ",
 "inspector_panel.build_group_fields.operation": "Operation:",
 "inspector_panel.build_group_fields.radius_or_coeff": "Parameter (k/r):",
 "inspector_panel.build_group_fields.modifier": "Modifier:",
@@ -684,6 +707,12 @@ L_EN: dict[str, str] = {
 "render_settings_panel.quality.fields_specs.area_ray_count": "Additional Rays to Light Sources (<3 is treated as 0):",
 "render_settings_panel.quality.fields_specs.top_light_count": "Top-k selection of light sources for additional rays:",
 
+"render_settings_panel.outline.header": "Selected Objects Outline",
+"render_settings_panel.outline.fields_specs.outline_enabled": "Show Outline",
+"render_settings_panel.outline.fields_specs.outline_color": "Outline Color:",
+"render_settings_panel.outline.fields_specs.outline_thickness": "Thickness (px):",
+"render_settings_panel.outline.fields_specs.outline_invert": "Invert Instead of Color",
+
 #endregion
 
 #region scene tree panel
@@ -718,6 +747,7 @@ L_EN: dict[str, str] = {
 "texture_picker_panel.slot_titles.albedo": "Albedo",
 "texture_picker_panel.slot_titles.normal": "Normal",
 "texture_picker_panel.slot_titles.height": "Height",
+"texture_picker_panel.mixed_slots": "Slots of the selected objects differ",
 
 "texture_picker_panel.init.window_title": "Textures — {slot_title}",
 "texture_picker_panel.init.search.placeholder": "Search by name…",
@@ -770,6 +800,7 @@ L_EN: dict[str, str] = {
 "render_previewer._paint_loading_splash.shader_failed.title": "Shader failed to compile",
 "render_previewer._paint_loading_splash.shader_failed.hint": "Fix the shader — the preview will rebuild itself",
 "render_previewer._paint_loading_splash.loading": "Loading shaders{dots}",
+"render_previewer._warmup_then_initialize.failed.log_debug": "SDForge.previewer: failed to start warmup before shader rebuild: {error}",
 #endregion
 
 #region scene_controller
@@ -821,6 +852,11 @@ L_EN: dict[str, str] = {
 
 #region main
 "main.init.log_debug": "SDForge started successfully",
+"main.setup.db_connect.error.log_debug": "SDForge.main: failed to connect to the database at startup: {error}",
+"main.setup.shader_warmup.started.log_debug": "SDForge.main: shader warmup started",
+"main.setup.shader_warmup.finished.log_debug": "SDForge.main: shader warmup finished, ok={ok}, error={error}",
+"main.setup.shader_warmup.failed.log_debug": "SDForge.main: failed to start shader warmup: {error}",
+"main.setup.shader_warmup.no_sdf_dict.log_debug": "SDForge.main: failed to get SDF types for warmup: {error}",
 
 #endregion
 

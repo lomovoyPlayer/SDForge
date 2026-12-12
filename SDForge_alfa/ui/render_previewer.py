@@ -14,7 +14,7 @@ SDForge: состояние сцены, история правок и вьюп�
   таймер кадров, сплеш загрузки и ошибки шейдера, экспорт кадра.
 
 Поток данных: панели и контроллер пишут в params -> сигналы params ->
-рендерер (GPURenderer) перечитывает params и перерисовывает кадр.
+рендерер (BakedSDFPipelineRenderer) перечитывает params и перерисовывает кадр.
 """
 
 import math
@@ -30,9 +30,9 @@ from PyQt5.QtGui import QVector3D, QVector2D
 from ..core.render.shader_builder import SDFShaderManager
 from ..core.data_classes import Figure, Operation, TreeObject, GroupOperation, Material, UNARY_OP_TYPE_NAMES, BINARY_OP_TYPE_NAMES
 
-from ..core.render.renderer_pipeline_sdf import GPURenderer
+from ..core.render.pipeline_project_baked_sdf import BakedSDFPipelineRenderer
 
-from ..config import SDF_FRAG_PATH, SDF_VERT_PATH, SDF_FRAG_FAST_PATH, log_debug, DEBUG_LOG_ENABLED
+from ..config import SDF_VERT_PATH, SDF_FRAG_FAST_PATH, log_debug, DEBUG_LOG_ENABLED
 from .. import localization
 
 # Индексы фигур дефолтного словаря — единственное место,
@@ -313,6 +313,12 @@ class RenderPreviewParams(QtCore.QObject):
         self.top_light_count = 3
         self.ngon_phase = 0
 
+        # Обводка выделенных объектов: только вьюпорт, в экспорт не попадает
+        self.outline_enabled = True
+        self.outline_color = [1.0, 0.667, 0.251]
+        self.outline_thickness = 2
+        self.outline_invert = False
+
         self.frame_export_resolution_scale = 1
         self.frame_export_show_floor = copy.copy(self.show_floor)
         self.frame_export_transparent_background = copy.copy(self.transparent_background)
@@ -343,6 +349,11 @@ class RenderPreviewParams(QtCore.QObject):
         self.render_settings[extract_name(f"{self.area_ray_count=}")] = self.area_ray_count
         self.render_settings[extract_name(f"{self.top_light_count=}")] = self.top_light_count
         self.render_settings[extract_name(f"{self.ngon_phase=}")] = self.ngon_phase
+
+        self.render_settings[extract_name(f"{self.outline_enabled=}")] = self.outline_enabled
+        self.render_settings[extract_name(f"{self.outline_color=}")] = self.outline_color
+        self.render_settings[extract_name(f"{self.outline_thickness=}")] = self.outline_thickness
+        self.render_settings[extract_name(f"{self.outline_invert=}")] = self.outline_invert
 
         self.render_settings[extract_name(f"{self.frame_export_resolution_scale=}")] = self.frame_export_resolution_scale
         self.render_settings[extract_name(f"{self.frame_export_show_floor=}")] = self.frame_export_show_floor
@@ -379,6 +390,8 @@ class RenderPreviewParams(QtCore.QObject):
         # selected_operation_index оставлен для обратной совместимости.
         self.selected_operation_index = 0
         self.selected_operation_indices: list[int] = []
+        # Явное «ничего не выбрано»: пустой список не подменяется fallback'ом
+        self._selection_cleared = False
         #endregion
 
         #region Fast mode
@@ -467,6 +480,10 @@ class RenderPreviewParams(QtCore.QObject):
                 indices.append(index)
 
         if not indices:
+            if self._selection_cleared:
+                self.selected_operation_indices = []
+                self.selected_operation_index = -1
+                return
             fallback = max(0, min(int(self.selected_operation_index), max_index))
             indices = [fallback]
 
@@ -474,6 +491,7 @@ class RenderPreviewParams(QtCore.QObject):
         self.selected_operation_index = indices[0]
 
     def set_selected_operation_indices(self, indices, emit=True):
+        self._selection_cleared = not indices
         self.selected_operation_indices = list(indices or [])
         self._normalize_selected_operation_indices()
         if emit:
@@ -726,6 +744,8 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
 
     export_progress = pyqtSignal(int, int)  # (готово чанков, всего чанков)
 
+    pick_resolved = pyqtSignal(int)  # индекс операции под кликом; -1 — промах
+
     MODE_NONE = 0
 
     MODE_OBJECT_ROTATE = 1
@@ -735,6 +755,9 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
     MODE_OBJECT_TRANSLATE = 3
 
     MODE_CAMERA_PAN = 4
+
+    # Сдвиг ЛКМ, при котором нажатие перестаёт считаться кликом (px)
+    CLICK_MOVE_THRESHOLD_PX = 4
 
     def __init__(self, params: RenderPreviewParams | None = None, parent=None):
         #region Qt-виджет
@@ -751,12 +774,13 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         #endregion
 
         #region Шейдеры
-        self._base_frag_code = _read_text_file(SDF_FRAG_PATH)
         self._vert_code = _read_text_file(SDF_VERT_PATH)
         self._fast_render_code = self._load_fast_render_code()
 
+        # Монолитный шейдер превью больше не нужен: рендерер собирает свои шейдеры сам.
+        # Менеджер остаётся ради индексов SDF-типов (get_figure_index / get_figure_names).
         self.shader_manager = SDFShaderManager(
-            base_shader=self._base_frag_code,
+            base_shader="",
             fast_render_code=self._fast_render_code,
         )
         #endregion
@@ -773,6 +797,15 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         self._request_seq = 0
         self._chunk_size_current = 16
         self._renderer_init_failed = False
+        self._init_progress_done = 0
+        self._init_progress_total = 0
+        #endregion
+
+        #region Пик объекта под курсором
+        self._pick_seq = 0
+        # Хранится только последний запрос: кадр может быть отброшен как
+        # устаревший или отменён (resize/экспорт), и ответ на него не придёт.
+        self._pending_picks: dict[int, tuple[float, float]] = {}
         #endregion
 
         #region Экспорт кадра
@@ -803,6 +836,10 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         self._drag_selected_objects = []
         self._drag_start_object_rots = []
         self._drag_start_object_positions = []
+
+        # Клик ЛКМ без сдвига — выбор объекта под курсором
+        self._click_press_pos = None
+        self._click_moved = False
         #endregion
 
         #region Таймеры
@@ -847,6 +884,8 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         if self._renderer_init_failed:
             return  # упавшую инициализацию перезапускаем только через пересборку шейдера
         self._renderer_start_scheduled = True
+        if not self._splash_timer.isActive():
+            self._splash_timer.start()
         QtCore.QTimer.singleShot(0, self._start_renderer)
 
     def _start_renderer(self):
@@ -854,31 +893,44 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         if self._renderer_initialized:
             return
 
-        # GL живёт в GUI-потоке: standalone-контекст moderngl в рабочем
-        # потоке на этом драйвере читает FBO как мусор (диагностировано).
-        # Методы рендерера принимают dict-payload — вызываем напрямую.
-        self.renderer = GPURenderer(use_thread=True)
-        self.renderer.init_done.connect(self._on_renderer_ready)
-        self.renderer.frame_ready.connect(self._on_frame_ready)
+        # ВРЕМЕННО (этап 0): граница интервала инициализации в логе
+        log_debug("SDForge.splash: renderer start")
 
-        _, frag_code = self.shader_manager.update_shader(self.params.sdf_dict)
+        if self.renderer is None:
+            self.renderer = BakedSDFPipelineRenderer(use_thread=True)
+            self.renderer.init_done.connect(self._on_renderer_ready)
+            self.renderer.init_progress.connect(self._on_init_progress)
+            self.renderer.frame_ready.connect(self._on_frame_ready)
+            self.renderer.pick_result.connect(self._on_pick_result)
+
+        self.shader_manager.update_shader(self.params.sdf_dict)
+        self._init_progress_done = 0
+        self._init_progress_total = 0
+        self._initialize_renderer()
+
+    def _init_payload(self) -> dict:
         profile = self._get_active_render_profile()
         self._chunk_size_current = int(profile["chunk_size"])
-        self.renderer.initialize({
-            "frag_code": frag_code,
+        return {
             "vert_code": self._vert_code,
+            "sdf_dict": self.params.sdf_dict,
             "chunk_size": int(profile["chunk_size"]),
             "w": max(1, self.width()),
             "h": max(1, self.height()),
             "preview_scale": float(profile["preview_scale"]),
-        })
+        }
+
+    def _initialize_renderer(self):
+        if self.renderer is None:
+            return
+        self.renderer.initialize(self._init_payload())
 
 
     def _rebuild_shader(self):
         if self.renderer is None or not self._renderer_initialized:
             return
         self.shader_manager.fast_render_code = self._load_fast_render_code()
-        _, frag_code = self.shader_manager.update_shader(self.params.sdf_dict)
+        self.shader_manager.update_shader(self.params.sdf_dict)
 
         self._render_in_progress = False
         self._rerender_requested = False
@@ -887,16 +939,10 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         self._splash_timer.start()
         self.update()
 
-        profile = self._get_active_render_profile()
         self._renderer_init_failed = False  # шейдер изменился — даём инициализации второй шанс
-        self.renderer.initialize({
-            "frag_code": frag_code,
-            "vert_code": self._vert_code,
-            "chunk_size": int(profile["chunk_size"]),
-            "w": max(1, self.width()),
-            "h": max(1, self.height()),
-            "preview_scale": float(profile["preview_scale"]),
-        })
+        self._init_progress_done = 0
+        self._init_progress_total = 0
+        self._initialize_renderer()
 
     def _load_fast_render_code(self) -> str:
         try:
@@ -935,6 +981,7 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         self.renderer.start_frame({
             "textures": list(self.params.texture_images) or None,
             "chunk_interval_ms": int(profile["chunk_interval_ms"]),
+            "pick_requests": [(rid, nx, ny) for rid, (nx, ny) in self._pending_picks.items()],
             "params": {
                 "cam_pos": list(self.params.camera_pos),
                 "cam_rot": list(self.params.camera_rot),
@@ -954,6 +1001,12 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
                 "top_light_count": int(self.params.top_light_count),
                 "ngon_phase": float(self.params.ngon_phase),
 
+                "selected_nodes": [int(i) for i in self.params.get_selected_operation_indices()],
+                "outline_enabled": bool(self.params.outline_enabled),
+                "outline_color": list(self.params.outline_color),
+                "outline_thickness": self.params.outline_thickness,
+                "outline_invert": bool(self.params.outline_invert),
+
                 "sample_seed": int(0), "dispersion": float(0), "sample_count": int(1), "sample_id": int(0), # заглушки
 
                 "output_linear": bool(False),
@@ -964,7 +1017,14 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
             },
         })
 
+    def _on_init_progress(self, done: int, total: int):
+        self._init_progress_done = int(done)
+        self._init_progress_total = int(total)
+        self.update()
+
     def _on_renderer_ready(self, ok: bool):
+        # ВРЕМЕННО (этап 0): граница интервала инициализации в логе
+        log_debug(f"SDForge.splash: init_done ok={ok}")
         if not ok:
             self._renderer_init_failed = True
             self._dbg("render_previewer._on_renderer_ready.init_failed.error.log_debug")
@@ -991,6 +1051,46 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
             self._rerender_requested = False
             self._rerender_reason = ""
             QtCore.QTimer.singleShot(0, self.request_render)
+
+    #region Пик объекта под курсором
+    def pick_at(self, pos: QtCore.QPoint) -> int:
+        """Запросить объект под точкой виджета; ответ придёт в pick_resolved."""
+        if not self._renderer_initialized or self.renderer is None:
+            return -1
+
+        self._pick_seq += 1
+        request_id = self._pick_seq
+        nx = min(1.0, max(0.0, pos.x() / max(1, self.width())))
+        ny = min(1.0, max(0.0, pos.y() / max(1, self.height())))
+        self._pending_picks = {request_id: (nx, ny)}
+
+        if self._export_state is not None or self._render_in_progress:
+            # запрос уедет со следующим кадром — после рендера или экспорта
+            self._rerender_requested = True
+            self._rerender_reason = "pick"
+        else:
+            self.request_render()
+        return request_id
+
+    def _on_pick_result(self, request_id: int, node_index: int):
+        request_id = int(request_id)
+        if self._pending_picks.pop(request_id, None) is None:
+            return  # ответ уже получен или запрос перекрыт новым
+        if request_id != self._pick_seq:
+            return
+
+        index = int(node_index)
+        operations = self.params.operations
+        hit = (
+            0 <= index < len(operations)
+            and operations[index] is not None
+            and operations[index].figure is not None
+        )
+        # Через превью — только одиночный выбор; промах снимает выделение
+        self.params.set_selected_operation_indices([index] if hit else [])
+        self.pick_resolved.emit(index if hit else -1)
+
+    #endregion
 
     def _on_frame_tick(self):
         if self.params.auto_time and self._renderer_initialized:
@@ -1211,6 +1311,9 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
 
     def mousePressEvent(self, event):
         buttons = event.buttons()
+        if event.button() == QtCore.Qt.LeftButton:
+            self._click_press_pos = QtCore.QPoint(event.pos())
+            self._click_moved = False
         self._begin_mouse_drag_session(event.pos(), buttons)
         if self._mouse_mode != self.MODE_NONE:
             self.setFocus(QtCore.Qt.MouseFocusReason)
@@ -1223,6 +1326,11 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
     def mouseMoveEvent(self, event):
         buttons = event.buttons()
         new_mode = self._resolve_mouse_mode(buttons)
+
+        if self._click_press_pos is not None and not self._click_moved and (buttons & QtCore.Qt.LeftButton):
+            delta = event.pos() - self._click_press_pos
+            if abs(delta.x()) > self.CLICK_MOVE_THRESHOLD_PX or abs(delta.y()) > self.CLICK_MOVE_THRESHOLD_PX:
+                self._click_moved = True
 
         if new_mode == self.MODE_NONE:
             self._mouse_mode = self.MODE_NONE
@@ -1315,6 +1423,11 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         buttons = event.buttons()
         new_mode = self._resolve_mouse_mode(buttons)
 
+        is_click = False
+        if event.button() == QtCore.Qt.LeftButton:
+            is_click = self._click_press_pos is not None and not self._click_moved
+            self._click_press_pos = None
+
         if new_mode == self.MODE_NONE:
             self._mouse_mode = self.MODE_NONE
             self._interaction_timer.stop()
@@ -1337,6 +1450,9 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
             self._drag_start_object_rots = []
             self._drag_start_object_positions = []
             self._drag_group_screen_center = QtCore.QPointF()
+
+            if is_click:
+                self.pick_at(event.pos())
         else:
             self._begin_mouse_drag_session(event.pos(), buttons)
             self.begin_external_fast_mode()
@@ -1363,13 +1479,11 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
     #region Сплэш загрузки
     def _on_splash_tick(self):
         self._splash_phase += 0.05
+        # ВРЕМЕННО (этап 0): heartbeat GUI-потока на время инициализации
+        log_debug(f"SDForge.splash: tick phase={self._splash_phase:.2f}")
         self.update()
 
     def _paint_loading_splash(self, painter: QPainter):
-
-        ### Заметка - в текущей версии сплеш работает частично из-за того, что запустить рендер в отдельном потоке не получилось. 
-        ### Поэтому сплеш провисвет вместе с всей программой, пока не завершится инициализация рендера. В будущем нужно будет исправить это.
-
         rect = self.rect()
         painter.fillRect(rect, QColor(13, 15, 21))
 
@@ -1453,18 +1567,22 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
             subtitle,
         )
 
-        # Индикатор без прогресса: бегущий блик пинг-понгом
+        # Полоса: детерминированная, пока рендерер сообщает прогресс, иначе бегущий блик
         bar_w = min(rect.width() - 48, max(120, total))
         bar_x = rect.center().x() - bar_w / 2
         bar_y = baseline + max(30, int(font.pointSize() * 1.8))
         painter.setPen(QtCore.Qt.NoPen)
         painter.setBrush(QColor(38, 43, 54))
         painter.drawRect(int(bar_x), int(bar_y), int(bar_w), 3)
-        sweep = 0.5 - 0.5 * math.cos(phase * 1.3)
-        head_w = max(24, bar_w / 4)
-        head_x = bar_x + sweep * (bar_w - head_w)
         painter.setBrush(QColor(96, 205, 255, 200))
-        painter.drawRect(int(head_x), int(bar_y), int(head_w), 3)
+        if self._init_progress_total > 0:
+            ratio = min(1.0, max(0.0, self._init_progress_done / self._init_progress_total))
+            painter.drawRect(int(bar_x), int(bar_y), int(bar_w * ratio), 3)
+        else:
+            sweep = 0.5 - 0.5 * math.cos(phase * 1.3)
+            head_w = max(24, bar_w / 4)
+            head_x = bar_x + sweep * (bar_w - head_w)
+            painter.drawRect(int(head_x), int(bar_y), int(head_w), 3)
     #endregion
 
     #region Навигация мышью
@@ -1547,7 +1665,7 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
     def _shutdown_background_work(self):
         self._suspend_background_work("close")
         if self.renderer is not None:
-            # контекст в GUI-потоке — освобождаем прямо здесь
+            # при use_thread=True release_all() блокирует GUI до завершения воркера
             self.renderer.release_all()
             self.renderer = None
 
