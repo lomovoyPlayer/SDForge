@@ -64,7 +64,7 @@ What the output means:
 The project database and log are created in `pykrita\SDForge data\`. Deleting this folder resets all projects.
 
 ## Optional support (Boosty):
-[https://boosty.to/sdforge](https://boosty.to/sdforge) This is an early alpha, so bug reports, feedback, and feature ideas are super welcome! I'll be taking a short break for the New Year holidays and plan to resume development on the next update in January.
+[https://boosty.to/sdforge](https://boosty.to/sdforge) 
 
 ## License
 
