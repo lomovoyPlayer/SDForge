@@ -62,3 +62,9 @@ What the output means:
 ## Data
 
 The project database and log are created in `pykrita\SDForge data\`. Deleting this folder resets all projects.
+
+
+## License
+
+SDForge is licensed under the [GNU General Public License v3.0](LICENSE).
+Copyright (C) 2026 lomovoyPlayer
