@@ -1,7 +1,7 @@
 /*
-!/SDForge_alfa/
+!/SDForge_alpha/
 !/piplib/
-!/SDForge_alfa.desktop
+!/SDForge_alpha.desktop
 !/README.md
 !.gitignore
 __pycache__/
@@ -19,5 +19,5 @@ __pycache__/
 *тмп
 
 # документация для разработки, плагином не читается
-SDForge_alfa/core/render/pipeline_base_docs.md
-SDForge_alfa/ui/widgets/forms_guide.md
+SDForge_alpha/core/render/pipeline_base_docs.md
+SDForge_alpha/ui/widgets/forms_guide.md

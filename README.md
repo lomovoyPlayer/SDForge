@@ -1,4 +1,4 @@
-# SDForge (alfa)
+# SDForge (alpha)
 
 A Krita plugin for 3D modeling of SDF scenes with raymarching rendering (ModernGL + PyQt5).
 
@@ -14,12 +14,12 @@ A Krita plugin for 3D modeling of SDF scenes with raymarching rendering (ModernG
 1. In Krita, open the resource folder: **Settings → Manage Resources → Open Resource Folder**, then go to the `pykrita` subfolder (create it if missing). The default path is `%APPDATA%\krita\pykrita`.
 2. Close Krita — a running Krita keeps the plugin's DLLs locked, so replacing an existing installation would fail.
 3. Copy three items into `pykrita`:
-   - the `SDForge_alfa` folder;
+   - the `SDForge_alpha` folder;
    - the `piplib` folder;
-   - the `SDForge_alfa.desktop` file.
+   - the `SDForge_alpha.desktop` file.
 
-   The `piplib` folder is required and must sit next to `SDForge_alfa` — that is where the plugin looks for it.
-4. Start Krita and enable the plugin: **Settings → Configure Krita → Python Plugin Manager → SDForge (alfa)**.
+   The `piplib` folder is required and must sit next to `SDForge_alpha` — that is where the plugin looks for it.
+4. Start Krita and enable the plugin: **Settings → Configure Krita → Python Plugin Manager → SDForge (alpha)**.
 5. Restart Krita.
 6. Open the plugin: **Tools → Scripts → SDForge**.
 
@@ -32,7 +32,7 @@ import sys, os
 p = os.path.join(os.environ["APPDATA"], "krita", "pykrita")
 if p not in sys.path:
     sys.path.insert(0, p)
-import SDForge_alfa
+import SDForge_alpha
 ```
 
 The **SDForge** entry appears in **Tools → Scripts** immediately, no restart needed. This lasts for one session only: run the command again after restarting Krita.
@@ -52,7 +52,7 @@ What the output means:
 
 - **Python is not 3.13** — the bundled `piplib` libraries will not load. Use a Krita build with Python 3.13, or replace the contents of `piplib` with libraries built for your Python version; this cannot be fixed with a Scripter command.
 - **`import PyQt5` fails** — this is a Qt6 build (Krita 6.x); the plugin is written for PyQt5.
-- **`No module named 'moderngl'` / `mgl`** — the `piplib` folder was not copied, or it is not next to `SDForge_alfa`.
+- **`No module named 'moderngl'` / `mgl`** — the `piplib` folder was not copied, or it is not next to `SDForge_alpha`.
 
 ## Data
 
