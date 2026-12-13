@@ -23,6 +23,11 @@ A Krita plugin for 3D modeling of SDF scenes with raymarching rendering (ModernG
 5. Restart Krita.
 6. Open the plugin: **Tools → Scripts → SDForge**.
 
+## First Launch & Performance
+
+- **First launch:** On the very first startup, the plugin may freeze Krita for about **1.5 minutes** and peak at **8–10 GB of RAM** (while initializing/compiling shaders). Please wait for it to finish — all subsequent launches are fast.
+- **Tested hardware:** Developed and tested on **AMD Radeon RX 6500 XT (4 GB VRAM)** and **32 GB RAM**.
+
 ## If the plugin does not show up, or your Krita version differs
 
 Open **Tools → Scripts → Scripter**, paste and run:
