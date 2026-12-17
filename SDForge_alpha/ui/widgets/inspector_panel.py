@@ -403,6 +403,68 @@ class InspectorPanel(QtWidgets.QScrollArea):
                     node.unary_op = Operation(v)
         return Binding(get, set_, commit=self._commit)
 
+    @staticmethod
+    def _repeat_of(fig) -> list:
+        """repeat фигуры как список из 4 float (nx, ny, nz, w)."""
+        return (list(getattr(fig, "repeat", None) or ()) + [0.0] * 4)[:4]
+
+    @staticmethod
+    def _repeat_default_step(fig) -> float:
+        """Шаг при включении повтора: две ширины фигуры, чтобы копии не перекрывались."""
+        elong = getattr(fig, "elongation", (1.0, 1.0, 1.0))
+        size = max(float(elong[0]), float(elong[1]), float(elong[2]), 1.0) * abs(float(getattr(fig, "scale", 1.0)))
+        return 2.0 * size
+
+    def _bind_repeat_mode(self):
+        """Режим повтора: 0 — выключен, 1 — линейный (w > 0), 2 — кольцо (w < 0)."""
+        def get():
+            figs = self._target_figures()
+            if not figs:
+                return None
+            w = float(self._repeat_of(figs[0])[3])
+            return 0 if w == 0.0 else (1 if w > 0.0 else 2)
+        def set_(v):
+            mode = int(v)
+            for fig in self._target_figures():
+                rep = self._repeat_of(fig)
+                w = float(rep[3])
+                if mode == 0:
+                    rep[3] = 0.0
+                else:
+                    rep[3] = (1.0 if mode == 1 else -1.0) * (abs(w) if w != 0.0 else self._repeat_default_step(fig))
+                fig.repeat = rep
+        return Binding(get, set_, commit=self._commit)
+
+    def _bind_repeat_count(self, index):
+        """Число копий по оси: 0 — ось выключена, -1 — бесконечно, N — ровно N копий."""
+        def get():
+            figs = self._target_figures()
+            if not figs:
+                return None
+            return int(round(float(self._repeat_of(figs[0])[index])))
+        def set_(v):
+            for fig in self._target_figures():
+                rep = self._repeat_of(fig)
+                rep[index] = float(int(v))
+                fig.repeat = rep
+        return Binding(get, set_, commit=self._commit)
+
+    def _bind_repeat_step(self):
+        """Шаг (линейный) или радиус и шаг (кольцо); знак w задаётся режимом."""
+        def get():
+            figs = self._target_figures()
+            if not figs:
+                return None
+            w = float(self._repeat_of(figs[0])[3])
+            return abs(w) if w != 0.0 else self._repeat_default_step(figs[0])
+        def set_(v):
+            for fig in self._target_figures():
+                rep = self._repeat_of(fig)
+                w = float(rep[3])
+                rep[3] = (-1.0 if w < 0.0 else 1.0) * max(float(v), 0.001)
+                fig.repeat = rep
+        return Binding(get, set_, commit=self._commit)
+
     def _bind_center_position(self, figures, commit):
         """Позиция общего центра: правка сдвигает все фигуры на одну дельту."""
         def get():
@@ -545,6 +607,9 @@ class InspectorPanel(QtWidgets.QScrollArea):
             self.form.add_float(localization.get_text("inspector_panel.build_figure_fields.scale"),  self._fig_attr("scale"),
                                 minimum=0.001, maximum=1000.0, step=0.01)
 
+        # Повтор
+        self._build_repeat_fields()
+
         # Текстуры
         self.form.add_header(localization.get_text("inspector_panel.build_figure_fields.textures"))
         if self._multi:
@@ -554,6 +619,25 @@ class InspectorPanel(QtWidgets.QScrollArea):
         else:
             self.form.add_widget(TextureSlotsWidget(
                 self.params, self.controller, base, commit=self._commit))
+
+    def _build_repeat_fields(self):
+        """Поля повтора: режим, число копий по осям, шаг (в кольце — радиус и шаг)."""
+        self.form.add_header(localization.get_text("inspector_panel.build_figure_fields.repeat"))
+        mode_field = self.form.add_combo(
+            localization.get_text("inspector_panel.build_figure_fields.repeat_mode"),
+            [(localization.get_text("inspector_panel.build_figure_fields.repeat_mode.off"), 0),
+             (localization.get_text("inspector_panel.build_figure_fields.repeat_mode.linear"), 1),
+             (localization.get_text("inspector_panel.build_figure_fields.repeat_mode.ring"), 2)],
+            self._bind_repeat_mode())
+        for index, axis in enumerate(("x", "y", "z")):
+            self.form.add_int(
+                localization.get_text(f"inspector_panel.build_figure_fields.repeat_count_{axis}"),
+                self._bind_repeat_count(index), minimum=-1, maximum=10000, step=1)
+        step = self.form.add_float(
+            localization.get_text("inspector_panel.build_figure_fields.repeat_step"),
+            self._bind_repeat_step(), minimum=0.001, maximum=1000.0, step=0.05)
+        step.setEnabled(mode_field.value() != 0)
+        mode_field.changed.connect(lambda v: (step.setEnabled(v != 0), step.refresh()))
 
     #endregion
 

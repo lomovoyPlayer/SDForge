@@ -39,6 +39,7 @@ from ...config import (
 )
 from .shader_builder import SDFShaderManager
 from ..data_classes import Figure, Material, Node, Operation, RGBA
+from ..math_utils import rotate_vec3_euler, vec3
 from .pipeline_base import (
     BasePipelineRenderer,
     CPUStage,
@@ -52,6 +53,10 @@ from .pipeline_base import (
 
 
 GOLDEN_ANGLE = 2.39996322972865332
+
+# Полуразмер бокса узла с бесконечным повтором: после обрезки в окно клипмапа
+# это означает полный перебейк окна.
+_UNBOUNDED_AABB_HALF = 1.0e9
 
 _MATERIAL_FIELDS = (
     "roughness",
@@ -156,6 +161,7 @@ class _FrozenFigure:
     scale: float
     node_textures: tuple[_FrozenTexSlot, _FrozenTexSlot, _FrozenTexSlot]
     extra_params: tuple[tuple[float, ...], ...]
+    repeat: tuple[float, float, float, float]
     trajectory_fn_id: str
     trajectory_params: tuple[tuple[str, Any], ...]
     trajectory_fn: Any
@@ -188,6 +194,7 @@ class _FrozenFigure:
             scale=float(fig.scale),
             node_textures=(slots[0], slots[1], slots[2]),
             extra_params=tuple(tuple(float(x) for x in row) for row in (fig.extra_params or ())),
+            repeat=tuple(float(v) for v in fig.repeat),
             trajectory_fn_id=str(fig.trajectory_fn_id or ""),
             trajectory_params=t_params,
             trajectory_fn=fig.trajectory_fn,
@@ -238,6 +245,7 @@ class _FrozenFigure:
             RGBA(float(rot[0]), float(rot[1]), float(rot[2]), 0.0),
             RGBA(self.elongation[0], self.elongation[1], self.elongation[2], self.scale),
             RGBA(float(node_textures_id[0]), float(node_textures_id[1]), float(node_textures_id[2]), 0.0),
+            RGBA(self.repeat[0], self.repeat[1], self.repeat[2], self.repeat[3]),
         ]
         for values in texture_params:
             params.append(RGBA(values[0], values[1], values[2], values[3]))
@@ -700,6 +708,7 @@ class _SDFPersistentState:
             tuple(float(v) for v in figure.elongation),
             float(figure.scale),
             tuple(tuple(float(x) for x in values) for values in figure.extra_params),
+            tuple(float(v) for v in figure.repeat),
             str(figure.trajectory_fn_id),
             t_params,
             tuple(tex_sig(tex) for tex in figure.node_textures),
@@ -1503,13 +1512,46 @@ class BakedSDFPipelineRenderer(BasePipelineRenderer):
         fig = getattr(op_or_fig, "figure", None)
         if fig is None:
             return None
-        pos, _ = cls._eval_fig_pos_rot(fig, time_val)
+        pos, rot = cls._eval_fig_pos_rot(fig, time_val)
         scale = abs(float(getattr(fig, "scale", 1.0)))
         elong = getattr(fig, "elongation", (1.0, 1.0, 1.0))
         rad = max(float(elong[0]), float(elong[1]), float(elong[2]), 1.0) * scale * 1.8
+
+        rep = (list(getattr(fig, "repeat", None) or ()) + [0.0] * 4)[:4]
+        w = float(rep[3])
+        if w == 0.0:
+            return (
+                (pos[0] - rad, pos[1] - rad, pos[2] - rad),
+                (pos[0] + rad, pos[1] + rad, pos[2] + rad),
+            )
+
+        counts = (float(rep[0]), float(rep[1]), float(rep[2]))
+        step = abs(w)
+        if w > 0.0:
+            unbounded = min(counts) < 0.0
+            ext = [rad + max(n - 1.0, 0.0) * step * 0.5 for n in counts]
+        else:
+            # Кольцо вокруг локальной Y: первое кольцо на радиусе step/2, кольца идут наружу с шагом step.
+            unbounded = counts[1] < 0.0 or counts[2] < 0.0
+            ring = rad + (max(counts[2], 1.0) - 0.5) * step
+            ext = [ring, rad + max(counts[1] - 1.0, 0.0) * step * 0.5, ring]
+
+        if unbounded:
+            half = (_UNBOUNDED_AABB_HALF, _UNBOUNDED_AABB_HALF, _UNBOUNDED_AABB_HALF)
+        else:
+            # Сетка повтора повёрнута вместе с фигурой: мировые полуразмеры = |R| * ext.
+            neg_rot = (-rot[0], -rot[1], -rot[2])
+            ax = rotate_vec3_euler(vec3(1.0, 0.0, 0.0), neg_rot)
+            ay = rotate_vec3_euler(vec3(0.0, 1.0, 0.0), neg_rot)
+            az = rotate_vec3_euler(vec3(0.0, 0.0, 1.0), neg_rot)
+            half = (
+                abs(ax.x()) * ext[0] + abs(ay.x()) * ext[1] + abs(az.x()) * ext[2],
+                abs(ax.y()) * ext[0] + abs(ay.y()) * ext[1] + abs(az.y()) * ext[2],
+                abs(ax.z()) * ext[0] + abs(ay.z()) * ext[1] + abs(az.z()) * ext[2],
+            )
         return (
-            (pos[0] - rad, pos[1] - rad, pos[2] - rad),
-            (pos[0] + rad, pos[1] + rad, pos[2] + rad),
+            (pos[0] - half[0], pos[1] - half[1], pos[2] - half[2]),
+            (pos[0] + half[0], pos[1] + half[1], pos[2] + half[2]),
         )
 
     def _bake_dirty_boxes(

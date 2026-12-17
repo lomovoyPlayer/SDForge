@@ -147,6 +147,7 @@ class Figure:
         elongation: list[float] = None,
         scale: float = 1.0,
         extra_params: list[list[float]] = None,
+        repeat: list[float] = None,
 
         trajectory_fn_id: str = "",
         trajectory_params: list = None,
@@ -162,6 +163,12 @@ class Figure:
         self.scale = scale or 0.001
         self.node_textures = [FigureTexture(), FigureTexture(), FigureHeightmap()]
         self.extra_params = extra_params or []
+
+        # repeat = [nx, ny, nz, w]: w == 0 — повтор выключен, w > 0 — линейный шаг,
+        # w < 0 — кольцо (|w| — радиус копий и шаг); n: 0 — ось выключена, -1 — бесконечно,
+        # N — ровно N копий (в кольце x — секторы по кругу, z — кольца наружу)
+        rep = [float(v) for v in (repeat if repeat is not None else ())]
+        self.repeat = (rep + [0.0] * 4)[:4]
 
         self.trajectory_fn_id = trajectory_fn_id or ""
         self.trajectory_params = trajectory_params or {}
@@ -240,6 +247,7 @@ class Figure:
             RGBA(rot[0], rot[1], rot[2], 0.0),
             RGBA(self.elongation[0], self.elongation[1], self.elongation[2], float(self.scale)),
             RGBA(float(node_textures_id[0]), float(node_textures_id[1]), float(node_textures_id[2]), 0.0),
+            RGBA(self.repeat[0], self.repeat[1], self.repeat[2], self.repeat[3]),
         ]
         for i, values in enumerate(texture_params):
             if len(values) != 4:

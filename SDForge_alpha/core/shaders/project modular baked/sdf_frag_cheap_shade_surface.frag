@@ -152,6 +152,7 @@ struct Node
 #define NODE_ID_SHIFT_ROTATION 3
 #define NODE_ID_SHIFT_ELONGATION_AND_SCALE 4
 #define NODE_ID_SHIFT_TEXTURES_ID 5
+#define NODE_ID_SHIFT_REPEAT 6
 
 // Uniforms
 uniform int u_nodesCount;
@@ -245,6 +246,8 @@ uniform bool u_physGlass; // Физическое стекло - включае�
 
 #define NODE_TEXTURES_ID(paramsStart) texelFetch(u_TBP, indexToCoords(paramsStart + NODE_ID_SHIFT_TEXTURES_ID, u_TBPWidth), 0).xyz
 
+#define NODE_REPEAT(paramsStart) texelFetch(u_TBP, indexToCoords(paramsStart + NODE_ID_SHIFT_REPEAT, u_TBPWidth), 0)
+
 // =====================================================================
 // RUNTIME GLOBALS
 // =====================================================================
@@ -254,6 +257,8 @@ vec3  gSunTrans;
 float gSkyDay;
 
 vec2 reg0, reg1, reg2, reg3, reg4, reg5, reg6, reg7;
+// Узел, чья карта высот накладывается на итоговое расстояние CSG (см. applyNodeHeight).
+int gHeightNode;
 
 // =====================================================================
 // LOW-LEVEL UTILS
@@ -318,6 +323,7 @@ void initRegisters()
     vec2 emptyVal = vec2(FAR_DIST, -1.0);
     reg0 = emptyVal; reg1 = emptyVal; reg2 = emptyVal; reg3 = emptyVal;
     reg4 = emptyVal; reg5 = emptyVal; reg6 = emptyVal; reg7 = emptyVal;
+    gHeightNode = -1;
 }
 
 // =====================================================================
@@ -335,6 +341,92 @@ vec3 inverseRotate3D(vec3 p, vec3 angles) {
     p.xz = rotate(-angles.y) * p.xz;
     p.yz = rotate(-angles.x) * p.yz;
     return p;
+}
+
+// =====================================================================
+// REPEAT
+// =====================================================================
+// rep = NODE_REPEAT(paramsStart) = (nx, ny, nz, w): w == 0 — повтор выключен,
+// w > 0 — линейный шаг, w < 0 — кольцо вокруг локальной оси Y (|w| — радиус
+// копий и шаг); n: 0 — ось выключена, -1 — бесконечно, N — ровно N копий
+// (в кольце x — число секторов по кругу, z — число колец наружу).
+// q — точка в повёрнутых осях фигуры, до деления на scale.
+
+// Копии по оси: N штук с шагом spacing, симметрично вокруг нуля.
+float repeatAxis(float v, float n, float spacing) {
+    if (n == 0.0) return v;
+    if (n < 0.0) return v - spacing * floor(v / spacing + 0.5);
+    float k = clamp(floor(v / spacing + n * 0.5), 0.0, n - 1.0);
+    return v - (k - (n - 1.0) * 0.5) * spacing;
+}
+
+// Радиус ближайшего кольца: кольца идут наружу с шагом m, первое — на m/2, без копий в центре.
+float repeatRingRadius(float r, float n, float m) {
+    if (n == 0.0) return 0.5 * m;
+    float k = max(floor(r / m), 0.0);
+    if (n > 0.0) k = min(k, n - 1.0);
+    return m * (0.5 + k);
+}
+
+vec3 applyRepeat(vec3 q, vec4 rep) {
+    float m = abs(rep.w);
+    if (rep.w > 0.0) {
+        q.x = repeatAxis(q.x, rep.x, m);
+        q.y = repeatAxis(q.y, rep.y, m);
+        q.z = repeatAxis(q.z, rep.z, m);
+    } else {
+        float r = length(q.xz);
+        float ringR = repeatRingRadius(r, rep.z, m);
+        if (rep.x < 0.0) {
+            q.x = r - ringR;
+            q.z = 0.0;
+        } else if (rep.x > 0.0) {
+            float sector = 6.2831853 / rep.x;
+            float a = atan(q.z, q.x);
+            a -= sector * floor(a / sector + 0.5);
+            q.x = r * cos(a) - ringR;
+            q.z = r * sin(a);
+        } else {
+            q.x -= ringR;
+        }
+        q.y = repeatAxis(q.y, rep.y, m);
+    }
+    return q;
+}
+
+// Мировая точка, приведённая к своей копии, — для текстурных сэмплов.
+vec3 repeatWorldPoint(vec3 worldPoint, int paramsStart) {
+    vec4 rep = NODE_REPEAT(paramsStart);
+    if (rep.w == 0.0) return worldPoint;
+    vec3 t = NODE_TRANSLATION(paramsStart);
+    vec3 r = NODE_ROTATION(paramsStart);
+    vec3 q = inverseRotate3D(worldPoint - t, r);
+    if (rep.w < 0.0 && rep.x < 0.0) {
+        // Полный оборот — единое тело вращения: текстура ложится на все кольца
+        // по реальной позиции, без свёртки по углу и радиусу; повтор по Y сохраняется.
+        q.y = repeatAxis(q.y, rep.y, abs(rep.w));
+    } else {
+        q = applyRepeat(q, rep);
+    }
+    return t + rotate3D(q, r);
+}
+
+// Угол копии для точки: кратный сектору поворот вокруг локальной Y; 0, если поворота нет.
+float repeatSectorAngle(vec3 worldPoint, int paramsStart) {
+    vec4 rep = NODE_REPEAT(paramsStart);
+    if (rep.w >= 0.0 || rep.x <= 0.0) return 0.0;
+    vec3 q = inverseRotate3D(worldPoint - NODE_TRANSLATION(paramsStart), NODE_ROTATION(paramsStart));
+    float sector = 6.2831853 / rep.x;
+    return sector * floor(atan(q.z, q.x) / sector + 0.5);
+}
+
+// Поворот нормали на угол копии: angle > 0 — привести к копии, angle < 0 — вернуть в мир.
+vec3 repeatRotateNormal(vec3 worldNormal, int paramsStart, float angle) {
+    if (angle == 0.0) return worldNormal;
+    vec3 r = NODE_ROTATION(paramsStart);
+    vec3 n = inverseRotate3D(worldNormal, r);
+    n.xz = vec2(n.x * cos(angle) + n.z * sin(angle), -n.x * sin(angle) + n.z * cos(angle));
+    return rotate3D(n, r);
 }
 
 // =====================================================================
@@ -393,8 +485,8 @@ bool loadNodeNormalMapParams(
     }
 
     int normalMapParamsIdx = normalMapInfo.y;
-    vec3 normalMapParams = texelFetch(u_TBP, indexToCoords(paramsStart + 4 + normalMapParamsIdx*2, u_TBPWidth), 0).xyz;
-    vec3 normalMapSizeScale = texelFetch(u_TBP, indexToCoords(paramsStart + 4 + normalMapParamsIdx*2 + 1, u_TBPWidth), 0).xyz;
+    vec3 normalMapParams = texelFetch(u_TBP, indexToCoords(paramsStart + 5 + normalMapParamsIdx*2, u_TBPWidth), 0).xyz;
+    vec3 normalMapSizeScale = texelFetch(u_TBP, indexToCoords(paramsStart + 5 + normalMapParamsIdx*2 + 1, u_TBPWidth), 0).xyz;
 
     normalMapOffset = normalMapParams.xy;
     normalMapRotation = normalMapParams.z;
@@ -421,8 +513,8 @@ bool loadNodeHeightMapParams(
     }
 
     int heightMapParamsIdx = heightMapInfo.y;
-    vec3 heightMapParams = texelFetch(u_TBP, indexToCoords(paramsStart + 4 + heightMapParamsIdx * 2, u_TBPWidth), 0).xyz;
-    vec4 heightMapSizeScale = texelFetch(u_TBP, indexToCoords(paramsStart + 4 + heightMapParamsIdx * 2 + 1, u_TBPWidth), 0).xyzw;
+    vec3 heightMapParams = texelFetch(u_TBP, indexToCoords(paramsStart + 5 + heightMapParamsIdx * 2, u_TBPWidth), 0).xyz;
+    vec4 heightMapSizeScale = texelFetch(u_TBP, indexToCoords(paramsStart + 5 + heightMapParamsIdx * 2 + 1, u_TBPWidth), 0).xyzw;
 
     heightMapOffset = heightMapParams.xy;
     heightMapRotation = heightMapParams.z;
@@ -448,8 +540,8 @@ bool loadNodeTextureParams(
     }
 
     int texParamsIdx = texInfo.y;
-    vec3 texParams = texelFetch(u_TBP, indexToCoords(paramsStart + 4 + texParamsIdx * 2, u_TBPWidth), 0).xyz;
-    vec3 texSizeScale = texelFetch(u_TBP, indexToCoords(paramsStart + 4 + texParamsIdx * 2 + 1, u_TBPWidth), 0).xyz;
+    vec3 texParams = texelFetch(u_TBP, indexToCoords(paramsStart + 5 + texParamsIdx * 2, u_TBPWidth), 0).xyz;
+    vec3 texSizeScale = texelFetch(u_TBP, indexToCoords(paramsStart + 5 + texParamsIdx * 2 + 1, u_TBPWidth), 0).xyz;
 
     texOffset = texParams.xy;
     texRotation = texParams.z;
@@ -693,6 +785,8 @@ vec2 evalNodeSDF(vec3 worldPoint, int nodeIndex, int paramsStart)
 
     vec3 p_local = worldPoint - translation;
     p_local = inverseRotate3D(p_local, rotation);
+    vec4 rep = NODE_REPEAT(paramsStart);
+    if (rep.w != 0.0) p_local = applyRepeat(p_local, rep);
     p_local /= scale;
 
     vec3 add = max(elongation - vec3(1.0), vec3(0.0));
@@ -704,6 +798,119 @@ vec2 evalNodeSDF(vec3 worldPoint, int nodeIndex, int paramsStart)
     float dist = evalSDF(p_sq, u_nodes[nodeIndex].figureType, paramsStart);
     dist *= min(min(sq.x, sq.y), sq.z);
     dist *= scale;
+
+    return vec2(dist, float(nodeIndex));
+}
+
+vec2 operation(int paramsStart, int nodeIndex)
+{
+    vec2 a = NODE_OPERATION_ARGUMENT_A(paramsStart);
+    vec2 b = NODE_OPERATION_ARGUMENT_B(paramsStart);
+    vec2 opRes = a;
+
+    switch (u_nodes[nodeIndex].operationType)
+    {
+        case OPERATION_SUBTYPE_UNION:
+        {
+            opRes.y = (a.x < b.x) ? a.y : b.y;
+            opRes.x = min(a.x, b.x);
+            gHeightNode = (a.x < b.x) ? int(a.y) : int(b.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_SUBTRACT:
+        {
+            opRes.y = a.y;
+            opRes.x = max(a.x, -b.x);
+            gHeightNode = (-b.x > a.x) ? int(b.y) : int(a.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_INTERSECT:
+        {
+            opRes.y = a.y;
+            opRes.x = max(a.x, b.x);
+            gHeightNode = (b.x > a.x) ? int(b.y) : int(a.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_SMOOTH_UNION:
+        {
+            opRes.y = (a.x < b.x) ? a.y : b.y;
+            opRes.x = smin(a.x, b.x, NODE_OPERATION_ARGUMENT_C(paramsStart));
+            gHeightNode = (a.x < b.x) ? int(a.y) : int(b.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_SMOOTH_SUBTRACT:
+        {
+            opRes.y = a.y;
+            opRes.x = smax(a.x, -b.x, NODE_OPERATION_ARGUMENT_C(paramsStart));
+            gHeightNode = (-b.x > a.x) ? int(b.y) : int(a.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_SMOOTH_INTERSECT:
+        {
+            opRes.y = a.y;
+            opRes.x = smax(a.x, b.x, NODE_OPERATION_ARGUMENT_C(paramsStart));
+            gHeightNode = (b.x > a.x) ? int(b.y) : int(a.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_CHAMBER_UNION:
+        {
+            float r = NODE_OPERATION_ARGUMENT_C(paramsStart);
+            opRes.y = (a.x < b.x) ? a.y : b.y;
+            opRes.x = min(min(a.x, b.x), (a.x - r + b.x) * sqrt(0.5));
+            gHeightNode = (a.x < b.x) ? int(a.y) : int(b.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_CHAMBER_SUBTRACT:
+        {
+            float r = NODE_OPERATION_ARGUMENT_C(paramsStart);
+            opRes.y = a.y;
+            opRes.x = max(max(a.x, -b.x), (a.x + r - b.x) * sqrt(0.5));
+            gHeightNode = (-b.x > a.x) ? int(b.y) : int(a.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_CHAMBER_INTERSECT:
+        {
+            float r = NODE_OPERATION_ARGUMENT_C(paramsStart);
+            opRes.y = a.y;
+            opRes.x = max(max(a.x, b.x), (a.x + r + b.x) * sqrt(0.5));
+            gHeightNode = (b.x > a.x) ? int(b.y) : int(a.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_ROUND:
+        {
+            float r = NODE_OPERATION_ARGUMENT_C(paramsStart);
+            opRes.y = a.y;
+            opRes.x = a.x - r;
+            gHeightNode = int(a.y);
+            break;
+        }
+        case OPERATION_SUBTYPE_SHELL:
+        {
+            float thickness = NODE_OPERATION_ARGUMENT_C(paramsStart);
+            opRes.y = a.y;
+            opRes.x = abs(a.x) - thickness;
+            gHeightNode = int(a.y);
+            break;
+        }
+        default:
+        {
+            opRes = a;
+            gHeightNode = int(a.y);
+            break;
+        }
+    }
+    writeRegister(NODE_OPERATION_ARGUMENT_A_REGISTER_ID(paramsStart), opRes);
+    return opRes;
+}
+
+// Карта высот по итоговому расстоянию CSG: рельеф ложится на поверхность после
+// операций, узел берётся по геометрическому победителю (gHeightNode).
+vec2 applyNodeHeight(vec3 worldPoint, vec2 res)
+{
+    int nodeIndex = gHeightNode;
+    if (nodeIndex < 0 || nodeIndex >= u_nodesCount) return res;
+
+    int paramsStart = int(u_nodes[nodeIndex].params.x);
 
     int hightTexID;
     vec2 hightMapOffset;
@@ -722,122 +929,46 @@ vec2 evalNodeSDF(vec3 worldPoint, int nodeIndex, int paramsStart)
         hightMapDepthScale
     );
 
-    if (hightMapExists && abs(hightMapDepthScale) > 1e-4 && dist < abs(hightMapDepthScale) + 0.01)
-    {
-        vec3 nLocal = calcNormalBase(p_sq, u_nodes[nodeIndex].figureType, paramsStart);
-        nLocal = normalize(nLocal / sq);
-        vec3 n = rotate3D(nLocal, rotation);
+    if (!hightMapExists || abs(hightMapDepthScale) <= 1e-4 || res.x >= abs(hightMapDepthScale) + 0.01) return res;
 
-        float height = triplanarHeight(
-            u_textures,
-            float(hightTexID),
-            worldPoint,
-            n,
-            hightMapOriginalSize,
-            hightMapOffset,
-            hightMapRotation,
-            hightMapTilingScale,
-            translation,
-            rotation,
-            blendSharpness,
-            hightMapDepthScale,
-            depthOffset
-        );
+    vec3 translation = NODE_TRANSLATION(paramsStart);
+    vec3 rotation = NODE_ROTATION(paramsStart);
+    vec3 elongation;
+    float scale;
+    getNodeElongationAndScale(paramsStart, elongation, scale);
 
-        dist -= height;
-        dist *= 0.5;
-    }
+    vec3 add = max(elongation - vec3(1.0), vec3(0.0));
+    vec3 sq  = max(min(elongation, vec3(1.0)), vec3(0.001));
 
-    return vec2(dist, float(nodeIndex));
-}
+    vec3 p_local = inverseRotate3D(worldPoint - translation, rotation);
+    vec4 rep = NODE_REPEAT(paramsStart);
+    if (rep.w != 0.0) p_local = applyRepeat(p_local, rep);
+    p_local /= scale;
+    vec3 p_sq = (p_local - clamp(p_local, -add, add)) / sq;
 
-vec2 operation(int paramsStart, int nodeIndex)
-{
-    vec2 a = NODE_OPERATION_ARGUMENT_A(paramsStart);
-    vec2 b = NODE_OPERATION_ARGUMENT_B(paramsStart);
-    vec2 opRes = a;
+    vec3 nLocal = calcNormalBase(p_sq, u_nodes[nodeIndex].figureType, paramsStart);
+    nLocal = normalize(nLocal / sq);
+    vec3 n = rotate3D(nLocal, rotation);
 
-    switch (u_nodes[nodeIndex].operationType)
-    {
-        case OPERATION_SUBTYPE_UNION:
-        {
-            opRes.y = (a.x < b.x) ? a.y : b.y;
-            opRes.x = min(a.x, b.x);
-            break;
-        }
-        case OPERATION_SUBTYPE_SUBTRACT:
-        {
-            opRes.y = a.y;
-            opRes.x = max(a.x, -b.x);
-            break;
-        }
-        case OPERATION_SUBTYPE_INTERSECT:
-        {
-            opRes.y = a.y;
-            opRes.x = max(a.x, b.x);
-            break;
-        }
-        case OPERATION_SUBTYPE_SMOOTH_UNION:
-        {
-            opRes.y = (a.x < b.x) ? a.y : b.y;
-            opRes.x = smin(a.x, b.x, NODE_OPERATION_ARGUMENT_C(paramsStart));
-            break;
-        }
-        case OPERATION_SUBTYPE_SMOOTH_SUBTRACT:
-        {
-            opRes.y = a.y;
-            opRes.x = smax(a.x, -b.x, NODE_OPERATION_ARGUMENT_C(paramsStart));
-            break;
-        }
-        case OPERATION_SUBTYPE_SMOOTH_INTERSECT:
-        {
-            opRes.y = a.y;
-            opRes.x = smax(a.x, b.x, NODE_OPERATION_ARGUMENT_C(paramsStart));
-            break;
-        }
-        case OPERATION_SUBTYPE_CHAMBER_UNION:
-        {
-            float r = NODE_OPERATION_ARGUMENT_C(paramsStart);
-            opRes.y = (a.x < b.x) ? a.y : b.y;
-            opRes.x = min(min(a.x, b.x), (a.x - r + b.x) * sqrt(0.5));
-            break;
-        }
-        case OPERATION_SUBTYPE_CHAMBER_SUBTRACT:
-        {
-            float r = NODE_OPERATION_ARGUMENT_C(paramsStart);
-            opRes.y = a.y;
-            opRes.x = max(max(a.x, -b.x), (a.x + r - b.x) * sqrt(0.5));
-            break;
-        }
-        case OPERATION_SUBTYPE_CHAMBER_INTERSECT:
-        {
-            float r = NODE_OPERATION_ARGUMENT_C(paramsStart);
-            opRes.y = a.y;
-            opRes.x = max(max(a.x, b.x), (a.x + r + b.x) * sqrt(0.5));
-            break;
-        }
-        case OPERATION_SUBTYPE_ROUND:
-        {
-            float r = NODE_OPERATION_ARGUMENT_C(paramsStart);
-            opRes.y = a.y;
-            opRes.x = a.x - r;
-            break;
-        }
-        case OPERATION_SUBTYPE_SHELL:
-        {
-            float thickness = NODE_OPERATION_ARGUMENT_C(paramsStart);
-            opRes.y = a.y;
-            opRes.x = abs(a.x) - thickness;
-            break;
-        }
-        default:
-        {
-            opRes = a;
-            break;
-        }
-    }
-    writeRegister(NODE_OPERATION_ARGUMENT_A_REGISTER_ID(paramsStart), opRes);
-    return opRes;
+    float height = triplanarHeight(
+        u_textures,
+        float(hightTexID),
+        repeatWorldPoint(worldPoint, paramsStart),
+        n,
+        hightMapOriginalSize,
+        hightMapOffset,
+        hightMapRotation,
+        hightMapTilingScale,
+        translation,
+        rotation,
+        blendSharpness,
+        hightMapDepthScale,
+        depthOffset
+    );
+
+    res.x -= height;
+    res.x *= 0.5;
+    return res;
 }
 
 vec2 mapBase(vec3 point)
@@ -854,7 +985,7 @@ vec2 mapBase(vec3 point)
         }
         lastRes = operation(paramsStart, i);
     }
-    return lastRes;
+    return applyNodeHeight(point, lastRes);
 }
 
 bool isLightNode(int nodeIndex)
@@ -910,7 +1041,7 @@ vec2 mapShadow(vec3 point)
         lastRes = operation(paramsStart, i);
     }
 
-    return lastRes;
+    return applyNodeHeight(point, lastRes);
 }
 
 // SDF только по источникам света (union по u_lights).
@@ -2176,7 +2307,7 @@ vec3 traceCheapGlassSideRay(vec3 origin, vec3 dir, float coneAperture)
                 vec3 hitTexColor = sampleSDFTexture(
                     u_textures,
                     float(hitTexID),
-                    p,
+                    repeatWorldPoint(p, paramsStart),
                     hitTexOriginalSize,
                     hitTexOffset,
                     hitTexRotation,
@@ -2248,7 +2379,7 @@ vec3 traceCheapGlassSideRay(vec3 origin, vec3 dir, float coneAperture)
                 vec3 hitTexColor = sampleSDFTexture(
                     u_textures,
                     float(hitTexID),
-                    grazingPoint,
+                    repeatWorldPoint(grazingPoint, paramsStart),
                     hitTexOriginalSize,
                     hitTexOffset,
                     hitTexRotation,
@@ -2355,8 +2486,10 @@ void main()
                                                     normalMapTilingScale);
     if(normalMapExists)
     {
-        vec3 objNormal = triplanarNormal(u_textures, float(normalMapTexID), currentOrigin, currentNormal, normalMapOriginalSize, normalMapOffset, normalMapRotation, normalMapTilingScale,
+        float repAngle = repeatSectorAngle(currentOrigin, paramsStart);
+        vec3 objNormal = triplanarNormal(u_textures, float(normalMapTexID), repeatWorldPoint(currentOrigin, paramsStart), repeatRotateNormal(currentNormal, paramsStart, repAngle), normalMapOriginalSize, normalMapOffset, normalMapRotation, normalMapTilingScale,
                                     NODE_TRANSLATION(paramsStart), NODE_ROTATION(paramsStart), blendSharpness);
+        objNormal = repeatRotateNormal(objNormal, paramsStart, -repAngle);
         
         // Смешиваем нормаль из карты с базовой нормалью, полученной от SDF
         currentNormal = normalize(mix(currentNormal, objNormal, 1.0));

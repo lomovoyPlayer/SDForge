@@ -205,6 +205,15 @@ L_RU: dict[str, str] = {
 "inspector_panel.build_figure_fields.rotation": "Вращение:",
 "inspector_panel.build_figure_fields.elongation": "Элонгация:",
 "inspector_panel.build_figure_fields.scale": "Масштаб:",
+"inspector_panel.build_figure_fields.repeat": "Повтор",
+"inspector_panel.build_figure_fields.repeat_mode": "Режим:",
+"inspector_panel.build_figure_fields.repeat_mode.off": "Выключен",
+"inspector_panel.build_figure_fields.repeat_mode.linear": "Линейный",
+"inspector_panel.build_figure_fields.repeat_mode.ring": "Кольцо",
+"inspector_panel.build_figure_fields.repeat_count_x": "Копий X:",
+"inspector_panel.build_figure_fields.repeat_count_y": "Копий Y:",
+"inspector_panel.build_figure_fields.repeat_count_z": "Копий Z:",
+"inspector_panel.build_figure_fields.repeat_step": "Шаг / радиус:",
 "inspector_panel.build_figure_fields.textures": "Текстуры",
 
 #endregion
@@ -629,6 +638,15 @@ L_EN: dict[str, str] = {
 "inspector_panel.build_figure_fields.rotation": "Rotation:",
 "inspector_panel.build_figure_fields.elongation": "Elongation:",
 "inspector_panel.build_figure_fields.scale": "Scale:",
+"inspector_panel.build_figure_fields.repeat": "Repeat",
+"inspector_panel.build_figure_fields.repeat_mode": "Mode:",
+"inspector_panel.build_figure_fields.repeat_mode.off": "Off",
+"inspector_panel.build_figure_fields.repeat_mode.linear": "Linear",
+"inspector_panel.build_figure_fields.repeat_mode.ring": "Ring",
+"inspector_panel.build_figure_fields.repeat_count_x": "Copies X:",
+"inspector_panel.build_figure_fields.repeat_count_y": "Copies Y:",
+"inspector_panel.build_figure_fields.repeat_count_z": "Copies Z:",
+"inspector_panel.build_figure_fields.repeat_step": "Step / radius:",
 "inspector_panel.build_figure_fields.textures": "Textures",
 
 #endregion
