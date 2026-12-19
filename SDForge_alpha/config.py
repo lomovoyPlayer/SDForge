@@ -46,5 +46,4 @@ def log_debug(message):
         pass
 
 
-
 DEFAULT_TEXTURE_MAX_SIZE: int = 1024

@@ -239,6 +239,69 @@ class Repository:
             log_debug(localization.get_text("repository._loads.error.log_debug"))
             return default
 
+    @staticmethod
+    def _remap_attach_refs(figure_json: Optional[str], id_map: Dict[int, int]) -> Optional[str]:
+        """JSON фигуры с перепакованной ссылкой привязки под id копии."""
+        if not figure_json or not id_map:
+            return figure_json
+        try:
+            payload = json.loads(figure_json)
+        except (ValueError, TypeError):
+            return figure_json
+        if not isinstance(payload, dict):
+            return figure_json
+        attach = payload.get("pivot_attach")
+        if not isinstance(attach, dict):
+            return figure_json
+        try:
+            target = int(attach.get("target_db_id"))
+        except (TypeError, ValueError):
+            return figure_json
+        if target not in id_map:
+            return figure_json
+        attach["target_db_id"] = id_map[target]
+        return json.dumps(payload, ensure_ascii=False)
+
+    @staticmethod
+    def _remap_pivot_ref(pivot_ref: Optional[str], id_map: Dict[int, int]) -> Optional[str]:
+        """pivot_ref группы с перепакованным id листа под id копии."""
+        if not pivot_ref or not id_map:
+            return pivot_ref
+        try:
+            data = json.loads(pivot_ref)
+        except (ValueError, TypeError):
+            return pivot_ref
+        if not isinstance(data, dict):
+            return pivot_ref
+        try:
+            leaf = int(data.get("leaf"))
+        except (TypeError, ValueError):
+            return pivot_ref
+        if leaf not in id_map:
+            return pivot_ref
+        data["leaf"] = id_map[leaf]
+        return json.dumps(data, ensure_ascii=False)
+
+    def _remap_copied_refs(self, rows, id_map: Dict[int, int]) -> None:
+        """После копирования узлов: перепаковать ссылки на узлы внутри копии."""
+        for r in rows:
+            new_figure = self._remap_attach_refs(r["figure"], id_map)
+            new_ref = self._remap_pivot_ref(r["pivot_ref"], id_map)
+            sets: List[str] = []
+            args: List[Any] = []
+            if new_figure != r["figure"]:
+                sets.append("figure = ?")
+                args.append(new_figure)
+            if new_ref != r["pivot_ref"]:
+                sets.append("pivot_ref = ?")
+                args.append(new_ref)
+            if not sets:
+                continue
+            args.append(id_map[r["id"]])
+            self.conn.execute(
+                f"UPDATE nodes SET {', '.join(sets)} WHERE id = ?", args
+            )
+
     def _touch_tree(self, tree_id: int) -> None:
         """Обновляет updated_at дерева (вызывается при любой правке узлов)."""
         self.conn.execute(
@@ -562,17 +625,19 @@ class Repository:
                     if pid is None or pid in id_map:
                         cur = self.conn.execute(
                             "INSERT INTO nodes(tree_id, parent_id, rank, kind, name, "
-                            "optype, operands, unaryoptype, unaryoperands, figure) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "optype, operands, unaryoptype, unaryoperands, figure, pivot_ref) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (new_tree_id, id_map.get(pid), r["rank"], r["kind"],
                              r["name"], r["optype"], r["operands"],
-                             r["unaryoptype"], r["unaryoperands"], r["figure"]),
+                             r["unaryoptype"], r["unaryoperands"], r["figure"],
+                             r["pivot_ref"]),
                         )
                         id_map[r["id"]] = cur.lastrowid
                         pending.remove(r)
                         progressed = True
                 if not progressed:
                     raise RuntimeError(localization.get_text("repository.duplicate_tree.error.cyclic_tree", tree_id=tree_id))
+            self._remap_copied_refs(rows, id_map)
         return new_tree_id
     
     #endregion
@@ -637,6 +702,7 @@ class Repository:
                  unary_operands: Optional[List[float]] = None,
                  figure: Optional[Figure] = None,
                  texture_slots: Optional[Dict[str, Any]] = None,
+                 pivot_ref: str = "",
                  index: Optional[int] = None) -> int:
         """Вставляет узел, затрагивая одну строку (+редкая перенумерация).
 
@@ -664,11 +730,11 @@ class Repository:
             rank = self._node_rank_for_insert(tree_id, parent_id, index)
             cur = self.conn.execute(
                 "INSERT INTO nodes(tree_id, parent_id, rank, kind, name, optype, "
-                "operands, unaryoptype, unaryoperands, figure) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "operands, unaryoptype, unaryoperands, figure, pivot_ref) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (tree_id, parent_id, rank, kind, name, optype,
                  operands_json, unary_optype if unary_optype is not None else -1,
-                 unary_operands_json, figure_json),
+                 unary_operands_json, figure_json, pivot_ref or ""),
             )
             self._touch_tree(tree_id)
             return cur.lastrowid
@@ -679,7 +745,8 @@ class Repository:
                     unary_optype: Optional[int] = None,
                     unary_operands: Optional[List[float]] = None,
                     figure: Optional[Figure] = None,
-                    texture_slots: Optional[Dict[str, Any]] = None) -> None:
+                    texture_slots: Optional[Dict[str, Any]] = None,
+                    pivot_ref: Optional[str] = None) -> None:
         """Точечное обновление параметров узла (одна строка).
         None-параметры не трогают соответствующие колонки.
         """
@@ -703,6 +770,9 @@ class Repository:
         if figure is not None:
             sets.append("figure = ?")
             args.append(self._dumps(self.figure_to_payload(figure, texture_slots)))
+        if pivot_ref is not None:
+            sets.append("pivot_ref = ?")
+            args.append(pivot_ref)
         if not sets:
             return
         tree_id = self._node_tree_id(node_id)
@@ -799,21 +869,23 @@ class Repository:
                         continue
                     cur = self.conn.execute(
                         "INSERT INTO nodes(tree_id, parent_id, rank, kind, name, "
-                        "optype, operands, unaryoptype, unaryoperands, figure) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "optype, operands, unaryoptype, unaryoperands, figure, pivot_ref) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (tree_id,
                          parent_id if is_root_copy else id_map[r["parent_id"]],
                          rank if is_root_copy else r["rank"],
                          r["kind"],
                          (r["name"] + localization.get_text("repository.duplicate_node.name_suffix")) if (is_root_copy and r["name"]) else r["name"],
                          r["optype"], r["operands"],
-                         r["unaryoptype"], r["unaryoperands"], r["figure"]),
+                         r["unaryoptype"], r["unaryoperands"], r["figure"],
+                         r["pivot_ref"]),
                     )
                     id_map[r["id"]] = cur.lastrowid
                     pending.remove(r)
                     progressed = True
                 if not progressed:
                     raise RuntimeError(localization.get_text("repository.duplicate_node.error.cyclic_tree", tree_id=tree_id))
+            self._remap_copied_refs([r for r in rows if r["id"] in subtree_ids], id_map)
             self._touch_tree(tree_id)
         return id_map[node_id]
 
@@ -853,6 +925,7 @@ class Repository:
                 unary_op_type=row["unaryoptype"] if row["unaryoptype"] is not None else -1,
                 operands=self._loads(row["operands"], [0.0] * 4),
                 unary_operands=self._loads(row["unaryoperands"], [0.0] * 4),
+                pivot_ref=row["pivot_ref"] if "pivot_ref" in row.keys() else "",
             )
             node.db_id = row["id"]
             node.name = row["name"]
@@ -899,14 +972,15 @@ class Repository:
         if isinstance(node, GroupOperation):
             cur = self.conn.execute(
                 "INSERT INTO nodes(id, tree_id, parent_id, rank, kind, name, optype, "
-                "operands, unaryoptype, unaryoperands, figure) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                "operands, unaryoptype, unaryoperands, figure, pivot_ref) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
                 (explicit_id, tree_id, parent_id, rank, KIND_GROUP,
                  getattr(node, "name", "") or "",
                  int(getattr(node, "op_type", 0)),
                  self._dumps([float(v) for v in (getattr(node, "operands", None) or [0.0] * 4)]),
                  int(getattr(node, "unary_op_type", -1)),
-                 self._dumps([float(v) for v in (getattr(node, "unary_operands", None) or [0.0] * 4)])),
+                 self._dumps([float(v) for v in (getattr(node, "unary_operands", None) or [0.0] * 4)]),
+                 getattr(node, "pivot_ref", "") or ""),
             )
             new_id = cur.lastrowid
             if keep_ids:

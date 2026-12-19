@@ -87,7 +87,7 @@ params.camera_pos / camera_rot и в translation/rotation выделенной �
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, MutableMapping, Optional, Sequence, Tuple
 
 from PyQt5 import QtCore, QtWidgets
 from PyQt5.QtCore import Qt, pyqtSignal
@@ -231,6 +231,57 @@ class AngleBinding(Binding):
 # Базовое поле
 # ----------------------------------------------------------------------
 #region
+class _InfoBadge(QtWidgets.QLabel):
+    """Круглый значок «?» со своей всплывающей подсказкой.
+
+    Стандартный тултип берёт цвета из палитры приложения, поэтому в Krita он
+    нередко выходит светлым текстом на светлом фоне. Здесь цвета заданы явно.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__("?", parent)
+        self.setStyleSheet(
+            "color: palette(window-text); border: 1px solid palette(mid);"
+            " border-radius: 9px; font-size: 12px; font-weight: bold;")
+        self.setFixedSize(18, 18)
+        self.setAlignment(Qt.AlignCenter)
+        self.setCursor(Qt.WhatsThisCursor)
+        self._text = ""
+        self._popup = None
+
+    def set_text(self, text: str) -> None:
+        self._text = text or ""
+        if self._popup is not None:
+            self._popup.setText(self._text)
+            self._popup.adjustSize()
+
+    def event(self, event):
+        if event.type() == QtCore.QEvent.ToolTip:
+            self._show_popup(event.globalPos())
+            return True
+        if event.type() == QtCore.QEvent.Leave:
+            if self._popup is not None:
+                self._popup.hide()
+        return super().event(event)
+
+    def _show_popup(self, global_pos) -> None:
+        if not self._text:
+            if self._popup is not None:
+                self._popup.hide()
+            return
+        if self._popup is None:
+            popup = QtWidgets.QLabel(self, Qt.ToolTip)
+            popup.setStyleSheet(
+                "background-color: #1f2226; color: #f4f4f4;"
+                " border: 1px solid #6b7078; border-radius: 4px; padding: 4px 8px;")
+            popup.setTextInteractionFlags(Qt.NoTextInteraction)
+            self._popup = popup
+        self._popup.setText(self._text)
+        self._popup.adjustSize()
+        self._popup.move(global_pos + QtCore.QPoint(12, 18))
+        self._popup.show()
+
+
 class FormField(QtWidgets.QWidget):
     """Базовое поле формы: подпись слева + виджет(ы) значения.
 
@@ -255,21 +306,38 @@ class FormField(QtWidgets.QWidget):
     changed = pyqtSignal(object)
 
     def __init__(self, label: str = "", binding: Optional[Binding] = None,
-                 syncable: bool = True, parent=None):
+                 syncable: bool = True, parent=None, info=None):
         super().__init__(parent)
         self._binding: Optional[Binding] = None
         self._loading = False
         self._data_valid = True
         self.syncable = syncable
+        self._info = info
+        self._info_label = None
 
         row = QtWidgets.QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         if label:
             row.addWidget(QtWidgets.QLabel(label))
+        if info is not None:
+            # Значок «?» со сноской; для callable текст пересчитывается в refresh()
+            self._info_label = _InfoBadge()
+            row.addWidget(self._info_label)
+            self._update_info()
         self._build(row)
 
         if binding is not None:
             self.bind(binding)
+
+    def _update_info(self) -> None:
+        """Обновить текст сноски (для callable — пересчитать)."""
+        if self._info_label is None:
+            return
+        try:
+            text = self._info() if callable(self._info) else self._info
+        except Exception:
+            text = ""
+        self._info_label.set_text(str(text or ""))
 
     #region --- API наследников --- #
 
@@ -333,6 +401,7 @@ class FormField(QtWidgets.QWidget):
         выключено): ручной setEnabled(False) панели не затирается, пока
         данные валидны.
         """
+        self._update_info()
         if self._binding is None or self.is_editing():
             return
         value = self._binding.get()
@@ -863,10 +932,19 @@ class Form(QtWidgets.QWidget):
     FormSync). Имеет смысл для форм, чьи данные меняются мимо UI
     (камера/трансформации мышью во вьюпорте); для остальных — False.
     Переключить позже: form.sync.set_enabled(on).
+
+    collapsible=True делает заголовки кликабельными: всё, что добавлено
+    после заголовка, попадает в секцию и сворачивается/разворачивается с
+    анимацией. Состояние — словарь collapsed_state (ключ → bool); панель
+    может передать свой и сохранять его, clear() состояние не сбрасывает.
     """
 
+    # (ключ секции, свёрнута) — панель может сохранять состояние секций
+    section_toggled = pyqtSignal(str, bool)
+
     def __init__(self, parent=None, *, sync: bool = False,
-                 sync_interval_ms: int = 150):
+                 sync_interval_ms: int = 150, collapsible: bool = False,
+                 collapsed_state: Optional[MutableMapping[str, bool]] = None):
         super().__init__(parent)
         self._layout = QtWidgets.QVBoxLayout(self)
         self._layout.setAlignment(Qt.AlignTop)
@@ -876,16 +954,58 @@ class Form(QtWidgets.QWidget):
         self._fields: List[FormField] = []
         self.sync.set_enabled(sync)
 
+        self._collapsible = bool(collapsible)
+        self._collapsed_state = collapsed_state if collapsed_state is not None else {}
+        self._sections: List[dict] = []
+        self._current = None
+        self._all_button = None
+
     #region --- Секции и произвольные виджеты --- #
 
-    def add_header(self, text: str) -> QtWidgets.QWidget:
+    def _content_layout(self) -> QtWidgets.QLayout:
+        """Layout, куда попадает следующий виджет: текущая секция или общий."""
+        if self._collapsible and self._current is not None:
+            return self._current["body"].layout()
+        return self._layout
+
+    def add_header(self, text: str, key: Optional[str] = None, *,
+                   collapsed: bool = False) -> QtWidgets.QWidget:
+        """Заголовок секции. key — ключ состояния (по умолчанию текст);
+        collapsed — состояние по умолчанию, если ключа ещё нет."""
         header = section_header(text)
+        if not self._collapsible:
+            self._layout.addWidget(header)
+            return header
+
+        key = key or text
+        is_collapsed = bool(self._collapsed_state.get(key, collapsed))
+        self._collapsed_state.setdefault(key, is_collapsed)
+
+        arrow = QtWidgets.QLabel("▸" if is_collapsed else "▾")
+        arrow.setStyleSheet("color: palette(mid); font-size: 11px;")
+        arrow.setFixedWidth(10)
+        arrow.setAlignment(Qt.AlignCenter)
+        header.layout().insertWidget(0, arrow)
+        header.setCursor(Qt.PointingHandCursor)
+        header.installEventFilter(self)
+
+        body = QtWidgets.QWidget()
+        body_layout = QtWidgets.QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        tune_layout(body_layout)
+        body.setVisible(not is_collapsed)
+
         self._layout.addWidget(header)
+        self._layout.addWidget(body)
+        self._sections.append({"key": key, "header": header, "body": body,
+                               "arrow": arrow, "anim": None})
+        self._current = self._sections[-1]
+        self._update_all_button()
         return header
 
     def add_widget(self, widget: QtWidgets.QWidget) -> QtWidgets.QWidget:
         """Произвольный виджет (например TextureSlotsWidget) — без сверки."""
-        self._layout.addWidget(widget)
+        self._content_layout().addWidget(widget)
         return widget
 
     def add_labeled(self, label: str,
@@ -896,17 +1016,124 @@ class Form(QtWidgets.QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(QtWidgets.QLabel(label))
         row.addWidget(widget, 1)
-        self._layout.addWidget(box)
+        self._content_layout().addWidget(box)
         return box
 
+    def add_toolbar_widget(self, widget: QtWidgets.QWidget) -> QtWidgets.QWidget:
+        """Виджет вне секций (над ними), не сворачивается."""
+        self._layout.addWidget(widget)
+        return widget
+
+    def add_collapse_all_button(self) -> QtWidgets.QToolButton:
+        """Кнопка «Свернуть всё / Развернуть всё»; переживает clear()."""
+        if self._all_button is None:
+            button = QtWidgets.QToolButton()
+            button.setAutoRaise(True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda: self.toggle_all())
+            self._all_button = button
+        if self._layout.indexOf(self._all_button) < 0:
+            self._layout.insertWidget(0, self._all_button)
+        self._update_all_button()
+        return self._all_button
+
     #endregion
-    
+
+    #region --- Сворачивание секций --- #
+
+    def eventFilter(self, obj, event):
+        if (self._collapsible
+                and event.type() == QtCore.QEvent.MouseButtonPress
+                and event.button() == Qt.LeftButton):
+            for section in self._sections:
+                if section["header"] is obj:
+                    self._toggle_section(section)
+                    return True
+        return super().eventFilter(obj, event)
+
+    def is_collapsed(self, key: str) -> bool:
+        return bool(self._collapsed_state.get(key, False))
+
+    def _any_expanded(self) -> bool:
+        return any(not bool(self._collapsed_state.get(section["key"], False))
+                   for section in self._sections)
+
+    def _update_all_button(self) -> None:
+        if self._all_button is None:
+            return
+        self._all_button.setText(
+            localization.get_text("forms.collapse_all") if self._any_expanded()
+            else localization.get_text("forms.expand_all"))
+
+    def _toggle_section(self, section: dict) -> None:
+        key = section["key"]
+        collapsed = not bool(self._collapsed_state.get(key, False))
+        self._set_section(section, collapsed, animate=True)
+        self.section_toggled.emit(key, collapsed)
+
+    def _set_section(self, section: dict, collapsed: bool, animate: bool) -> None:
+        body = section["body"]
+        self._collapsed_state[section["key"]] = collapsed
+        section["arrow"].setText("▸" if collapsed else "▾")
+
+        anim = section["anim"]
+        if anim is not None:
+            # Остановка анимации может испустить finished — обработчик его игнорирует
+            section["ignore_finish"] = True
+            anim.stop()
+        if not animate or not self.isVisible():
+            body.setMaximumHeight(QtWidgets.QWIDGETSIZE_MAX)
+            body.setVisible(not collapsed)
+            self._update_all_button()
+            return
+
+        if anim is None:
+            anim = QtCore.QPropertyAnimation(body, b"maximumHeight", self)
+            anim.setDuration(180)
+            anim.setEasingCurve(QtCore.QEasingCurve.InOutCubic)
+            anim.finished.connect(
+                lambda s=section: self._on_section_animation_finished(s))
+            section["anim"] = anim
+        section["ignore_finish"] = False
+        # Повторный клик во время анимации разворачивает её от текущей высоты
+        current = body.height() if body.isVisible() else 0
+        if collapsed:
+            anim.setStartValue(current)
+            anim.setEndValue(0)
+        else:
+            body.setVisible(True)
+            anim.setStartValue(current)
+            anim.setEndValue(body.sizeHint().height())
+        anim.start()
+        self._update_all_button()
+
+    def _on_section_animation_finished(self, section: dict) -> None:
+        if section.get("ignore_finish"):
+            return
+        body = section["body"]
+        if bool(self._collapsed_state.get(section["key"], False)):
+            body.setVisible(False)
+        else:
+            body.setMaximumHeight(QtWidgets.QWIDGETSIZE_MAX)
+
+    def set_all_collapsed(self, collapsed: bool) -> None:
+        """Свернуть или развернуть все секции формы."""
+        for section in self._sections:
+            if bool(self._collapsed_state.get(section["key"], False)) != collapsed:
+                self._set_section(section, collapsed, animate=True)
+                self.section_toggled.emit(section["key"], collapsed)
+
+    def toggle_all(self) -> None:
+        self.set_all_collapsed(self._any_expanded())
+
+    #endregion
+
     #region --- Поля --- #
 
     def add_field(self, field: FormField) -> FormField:
         self._fields.append(field)
         self.sync.register(field)
-        self._layout.addWidget(field)
+        self._content_layout().addWidget(field)
         return field
 
     def add_text(self, label, binding=None, **kw) -> TextField:
@@ -1041,14 +1268,26 @@ class Form(QtWidgets.QWidget):
 
     def clear(self) -> None:
         """Удалить все поля и секции (аналог InspectorPanel.rebuild).
-        Состояние синхронизации (вкл/выкл) сохраняется."""
+        Состояние синхронизации (вкл/выкл) и свёрнутость секций сохраняются."""
+        for section in self._sections:
+            anim = section["anim"]
+            if anim is not None:
+                anim.stop()
+                anim.deleteLater()
+        self._sections.clear()
+        self._current = None
         self.sync.clear()
         self._fields.clear()
         while self._layout.count():
             item = self._layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                if widget is self._all_button:
+                    continue
                 widget.deleteLater()
+        if self._all_button is not None:
+            self._layout.insertWidget(0, self._all_button)
+        self._update_all_button()
 
     #endregion
 

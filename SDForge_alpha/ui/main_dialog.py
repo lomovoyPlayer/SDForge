@@ -98,6 +98,7 @@ class SDForgeDialog(QtWidgets.QDialog):
             self.controller.repo.sdf_dict_for_shader()
         )
         self.render_previewer.pick_resolved.connect(self.controller.select_operation_index)
+        self.render_previewer.pivot_picked.connect(self.controller.add_pivot_from_pick)
             # endregion
 
             # region --- Правая колонка: инспектор и настройки рендера --- #
@@ -127,12 +128,17 @@ class SDForgeDialog(QtWidgets.QDialog):
         self.main_splitter.setStretchFactor(1, 6)   # превьювер — главный приоритет
         self.main_splitter.setStretchFactor(2, 2)
         self.main_splitter.setSizes([250, 1000, 420])  # стартовые пропорции
-        try:
-            sizes = self.controller.repo.get_misc().get("main_splitter_sizes")
-            if sizes:
-                self.main_splitter.setSizes([int(v) for v in sizes.split(",")])
-        except Exception:
-            pass
+
+        # Геометрия окна и размеры колонок живут в misc. Пишем не только при
+        # закрытии: при выходе из Krita closeEvent может не прийти.
+        self._layout_shown_once = False
+        self._layout_save_timer = QtCore.QTimer(self)
+        self._layout_save_timer.setSingleShot(True)
+        self._layout_save_timer.setInterval(400)
+        self._layout_save_timer.timeout.connect(self._save_layout)
+        self.main_splitter.splitterMoved.connect(
+            lambda _pos, _index: self._layout_save_timer.start())
+        self._restore_layout()
 
         layout = QtWidgets.QVBoxLayout(self)
 
@@ -159,6 +165,60 @@ class SDForgeDialog(QtWidgets.QDialog):
 
         # --- Открываем последнее дерево, а при пустой БД — сидим демо --- #
         QtCore.QTimer.singleShot(0, self._open_initial_tree)
+
+    def _restore_layout(self) -> None:
+        """Геометрия окна и размеры колонок из misc."""
+        try:
+            misc = self.controller.repo.get_misc()
+        except Exception:
+            return
+        geometry = misc.get("main_geometry")
+        if geometry:
+            try:
+                self.restoreGeometry(
+                    QtCore.QByteArray.fromBase64(str(geometry).encode("ascii")))
+            except Exception:
+                pass
+        self._restore_splitter_sizes(misc)
+
+    def _restore_splitter_sizes(self, misc=None) -> None:
+        """Размеры колонок сплиттера из misc."""
+        try:
+            if misc is None:
+                misc = self.controller.repo.get_misc()
+            sizes = misc.get("main_splitter_sizes")
+        except Exception:
+            return
+        if not sizes:
+            return
+        try:
+            self.main_splitter.setSizes([int(v) for v in str(sizes).split(",")])
+        except (TypeError, ValueError):
+            pass
+
+    def _save_layout(self) -> None:
+        """Записать геометрию окна и размеры колонок в misc."""
+        try:
+            geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")
+            sizes = ",".join(str(s) for s in self.main_splitter.sizes())
+            self.controller.repo.update_misc({
+                "main_geometry": geometry,
+                "main_splitter_sizes": sizes,
+            })
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._layout_shown_once:
+            self._layout_shown_once = True
+            # До show() ширина сплиттера ещё не известна, и размеры масштабируются
+            # под неё; после первой раскладки применяем сохранённые значения ещё раз
+            self._restore_splitter_sizes()
+
+    def hideEvent(self, event):
+        self._save_layout()
+        super().hideEvent(event)
 
     def _open_initial_tree(self) -> None:
         trees = self.controller.list_trees()
@@ -187,10 +247,5 @@ class SDForgeDialog(QtWidgets.QDialog):
         self.controller.save_selected_scene()
         self.controller.save_all()
         self.render_params.scene_history.clear()
-        try:
-            self.controller.repo.update_misc({
-                "main_splitter_sizes": ",".join(str(s) for s in self.main_splitter.sizes())
-            })
-        except Exception:
-            pass
+        self._save_layout()
         super().closeEvent(event)

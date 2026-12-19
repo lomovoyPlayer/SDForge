@@ -32,7 +32,13 @@ from PyQt5.QtCore import pyqtSignal
 from .render_previewer import RenderPreviewParams
 
 from ..config import log_debug
-from ..core.data_classes import Figure, GroupOperation, Material, Operation, TreeObject
+from ..core.data_classes import Figure, GroupOperation, Material, Operation, TreeObject, ORIGIN_PIVOT
+from ..core.pivots import (
+    attachment_depends_on, attachment_record, clear_attachment, figure_eval_pos_rot,
+    format_pivot_ref, is_attached, iter_group_nodes, iter_leaf_nodes, leaf_figure,
+    make_attachment, mirror_plane_normal, next_pivot_name, parse_pivot_ref, pivot_local,
+    reanchor_attachments, reflect_figures, resolve_selection_pivot, world_to_figure_point,
+)
 from ..core.database.repository import KIND_FIGURE, KIND_GROUP, Repository
 from .. import localization
 
@@ -199,6 +205,8 @@ class SceneController(QtCore.QObject):
         self.params.scene_history.forget(tree_id)
         if tree_id == self.current_tree_id:
             self.current_tree_id = None
+            self.selected_node_ids = []
+            self.params.selected_node_ids = []
             self.params.set_scene_root(None, rebuild=True, emit=True)
             remaining = self.repo.list_trees()
             if remaining:
@@ -371,6 +379,171 @@ class SceneController(QtCore.QObject):
 
     #endregion
     # ------------------------------------------------------------------
+    # Точки трансформации
+    # ------------------------------------------------------------------
+    #region
+    @staticmethod
+    def _figure_of(node):
+        """Фигура листа (None для группы или листа без фигуры)."""
+        return leaf_figure(node)
+
+    def _retarget_pivot_refs(self, db_id: int, old_name: str,
+                             new_name: Optional[str]) -> list:
+        """Обновить ссылки на точку old_name листа db_id; вернуть затронутые узлы.
+
+        new_name=None — точка удалена: ссылки в привязках остаются как есть
+        (привязка становится недействительной), pivot_ref групп сбрасывается.
+        """
+        affected = []
+        root = self.params.scene_root
+        if root is None:
+            return affected
+        for leaf in iter_leaf_nodes(root):
+            record = attachment_record(self._figure_of(leaf))
+            if not record or record.get("target_pivot") != old_name:
+                continue
+            try:
+                is_target = int(record.get("target_db_id")) == db_id
+            except (TypeError, ValueError):
+                is_target = False
+            if is_target:
+                if new_name is not None:
+                    record["target_pivot"] = new_name
+                affected.append(leaf)
+        for group in iter_group_nodes(root):
+            leaf_id, pivot = parse_pivot_ref(getattr(group, "pivot_ref", ""))
+            if leaf_id == db_id and pivot == old_name:
+                group.pivot_ref = format_pivot_ref(leaf_id, new_name)
+                affected.append(group)
+        return affected
+
+    def add_pivot(self, db_id: int, local=None, name: Optional[str] = None) -> Optional[str]:
+        """Добавить листу точку трансформации и сделать её активной."""
+        node = self.find_node(db_id)
+        fig = self._figure_of(node)
+        if fig is None:
+            return None
+        name = (name or "").strip() or next_pivot_name(fig)
+        if name == ORIGIN_PIVOT or name in fig.pivots:
+            return None
+        values = [float(v) for v in (local or (0.0, 0.0, 0.0))][:3]
+        fig.pivots[name] = values + [0.0] * (3 - len(values))
+        fig.pivot_active = name
+        self.commit_node(node)
+        return name
+
+    def remove_pivot(self, db_id: int, name: str) -> None:
+        """Удалить точку листа; ссылки на неё в привязках становятся недействительными."""
+        node = self.find_node(db_id)
+        fig = self._figure_of(node)
+        if fig is None or name == ORIGIN_PIVOT or name not in fig.pivots:
+            return
+        del fig.pivots[name]
+        if fig.pivot_active == name:
+            fig.pivot_active = ORIGIN_PIVOT
+        self.commit_nodes([node] + self._retarget_pivot_refs(db_id, name, None))
+
+    def rename_pivot(self, db_id: int, old_name: str, new_name: str) -> bool:
+        """Переименовать точку листа, обновив ссылки на неё."""
+        new_name = (new_name or "").strip()
+        node = self.find_node(db_id)
+        fig = self._figure_of(node)
+        if fig is None or not new_name or new_name in (ORIGIN_PIVOT, old_name):
+            return False
+        if old_name not in fig.pivots or new_name in fig.pivots:
+            return False
+        fig.pivots[new_name] = fig.pivots.pop(old_name)
+        if fig.pivot_active == old_name:
+            fig.pivot_active = new_name
+        record = attachment_record(fig)
+        if record and record.get("self_pivot") == old_name:
+            record["self_pivot"] = new_name
+        self.commit_nodes([node] + self._retarget_pivot_refs(db_id, old_name, new_name))
+        return True
+
+    def attach_to(self, db_id: int, target_db_id: int, target_pivot: str,
+                  self_pivot: str) -> bool:
+        """Привязать точку листа к точке другого листа; решатель совместит точки."""
+        node = self.find_node(db_id)
+        target = self.find_node(target_db_id)
+        fig, target_fig = self._figure_of(node), self._figure_of(target)
+        if fig is None or target_fig is None or node is target:
+            return False
+        if pivot_local(fig, self_pivot) is None or pivot_local(target_fig, target_pivot) is None:
+            return False
+        if (getattr(fig, "trajectory_fn", None) is not None
+                or getattr(target_fig, "trajectory_fn", None) is not None):
+            return False
+        if attachment_depends_on(self.params.scene_root, target, db_id):
+            return False
+        make_attachment(fig, target_fig, target_db_id, target_pivot, self_pivot)
+        self.commit_node(node)
+        return True
+
+    def detach(self, db_id: int) -> None:
+        """Отвязать лист: текущие позиция и поворот сохраняются."""
+        node = self.find_node(db_id)
+        fig = self._figure_of(node)
+        if fig is None or not is_attached(fig):
+            return
+        clear_attachment(fig)
+        self.commit_node(node)
+
+    def add_pivot_from_pick(self, operation_index: int, world_pos,
+                            frame_time: Optional[float] = None) -> Optional[str]:
+        """Точка трансформации по клику во вьюпорте: мировая позиция → локальные координаты.
+
+        frame_time — время кадра, в котором сделан пик: позиция хита относится
+        к нему, а не к текущему моменту (важно для фигур с траекторией).
+        """
+        operations = self.params.operations or []
+        figure = None
+        if operation_index is not None and 0 <= int(operation_index) < len(operations):
+            op = operations[int(operation_index)]
+            figure = op.figure if op is not None else None
+        node = self._find_node_by_figure(figure)
+        db_id = getattr(node, "db_id", None) if node is not None else None
+        if figure is None or db_id is None:
+            return None
+        t = self.params.time_value if frame_time is None else float(frame_time)
+        pos, rot = figure_eval_pos_rot(figure, float(t))
+        name = self.add_pivot(db_id, local=world_to_figure_point(figure, world_pos, pos, rot))
+        self.select_nodes([db_id])
+        self.params.pivot_pick_mode = False
+        self.params.emit_changed()
+        return name
+
+    def mirror_selection(self, axis: str) -> bool:
+        """Отразить выделенные фигуры относительно плоскости через активную точку.
+
+        Нормаль плоскости — выбранная ось в мировых осях или в осях фигуры,
+        которой принадлежит активная точка (params.pivot_mirror_frame).
+        """
+        figures = self.params.get_selected_figures()
+        root = self.params.scene_root
+        if not figures:
+            return False
+        try:
+            point, owner = resolve_selection_pivot(
+                root, self.params.selected_node_ids, figures,
+                float(self.params.time_value))
+        except Exception as exc:
+            log_debug(localization.get_text(
+                "scene_controller.mirror_selection.pivot_failed.log_debug", error=exc))
+            return False
+        if point is None:
+            return False
+        normal = mirror_plane_normal(axis, self.params.pivot_mirror_frame, owner)
+        if normal is None:
+            return False
+        reflect_figures(figures, point, normal)
+        reanchor_attachments(root, figures)
+        nodes = [self._find_node_by_figure(fig) for fig in figures]
+        self.commit_nodes([node for node in nodes if node is not None])
+        return True
+
+    #endregion
+    # ------------------------------------------------------------------
     # Узлы: правка параметров (без перестройки структуры)
     # ------------------------------------------------------------------
     #region
@@ -411,6 +584,7 @@ class SceneController(QtCore.QObject):
                 operands=[float(v) for v in node.operands],
                 unary_optype=int(node.unary_op_type),
                 unary_operands=[float(v) for v in node.unary_operands],
+                pivot_ref=getattr(node, "pivot_ref", "") or "",
             )
         elif isinstance(node, TreeObject):
             base = node.base_object
@@ -524,6 +698,7 @@ class SceneController(QtCore.QObject):
         indices = [index_by_fig[id(f)] for f in figures if id(f) in index_by_fig]
         self.params.set_selected_operation_indices(indices, emit=True)
         self.selected_node_ids = unique_ids
+        self.params.selected_node_ids = list(unique_ids)
         self.selected_node_id = unique_ids[-1] if unique_ids else -1
         self.selection_changed.emit(self.selected_node_id)
         self.selection_list_changed.emit(list(unique_ids))

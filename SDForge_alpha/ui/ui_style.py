@@ -14,7 +14,7 @@ setStyleSheet / голых QLabel.
 
 from typing import List
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtGui, QtWidgets
 from PyQt5.QtCore import Qt
 
 # ----------------------------------------------------------------------
@@ -104,6 +104,30 @@ def style_color_button(btn: QtWidgets.QPushButton, rgb) -> None:
         f"background-color: rgb({r},{g},{b});"
         f" border: 1px solid {border}; border-radius: 3px;"
     )
+
+# ----------------------------------------------------------------------
+# Значок замка
+# ----------------------------------------------------------------------
+
+def lock_icon(locked: bool) -> QtGui.QIcon:
+    """Значок замка 14x14: закрыт — дужка на теле, открыт — дужка сдвинута вправо."""
+    pixmap = QtGui.QPixmap(14, 14)
+    pixmap.fill(Qt.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    color = QtGui.QColor(160, 165, 175)
+    pen = QtGui.QPen(color)
+    pen.setWidthF(1.4)
+    painter.setPen(pen)
+    painter.setBrush(color if locked else Qt.NoBrush)
+    painter.drawRoundedRect(2, 6, 10, 7, 1.5, 1.5)
+    painter.setBrush(Qt.NoBrush)
+    if locked:
+        painter.drawArc(4, 1, 6, 9, 0, 180 * 16)
+    else:
+        painter.drawArc(6, 0, 6, 9, 0, 180 * 16)
+    painter.end()
+    return QtGui.QIcon(pixmap)
 
 # ----------------------------------------------------------------------
 # Опасные действия

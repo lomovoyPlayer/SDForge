@@ -29,6 +29,9 @@ from ..core.math_utils import *
 from PyQt5.QtGui import QVector3D, QVector2D
 from ..core.render.shader_builder import SDFShaderManager
 from ..core.data_classes import Figure, Operation, TreeObject, GroupOperation, Material, UNARY_OP_TYPE_NAMES, BINARY_OP_TYPE_NAMES
+from ..core.pivots import (
+    mirror_plane_normal, reanchor_attachments, resolve_selection_pivot, solve_attachments,
+)
 
 from ..core.render.pipeline_project_baked_sdf import BakedSDFPipelineRenderer
 
@@ -45,6 +48,9 @@ DEFAULT_FIGURE_INDEX = {
 OP_UNION = BINARY_OP_TYPE_NAMES.index("Union")
 OP_ROUND = len(BINARY_OP_TYPE_NAMES) + UNARY_OP_TYPE_NAMES.index("Round")
 OP_SHELL = len(BINARY_OP_TYPE_NAMES) + UNARY_OP_TYPE_NAMES.index("Shell")
+
+# Маркер активной точки трансформации: длина осей на экране (пиксели)
+PIVOT_AXIS_LENGTH_PX = 40.0
 
 
 def _read_text_file(path: str) -> str:
@@ -285,6 +291,13 @@ class RenderPreviewParams(QtCore.QObject):
         self.time_scale = 1.0
         self.auto_time = True
         self.time_value = 0.0
+
+        # db_id выделенных узлов (заполняется контроллером) — нужны для выбора
+        # точки трансформации; плоский список операций их не различает
+        self.selected_node_ids: list[int] = []
+        # Режим «поставить точку кликом»: следующий клик во вьюпорте создаёт
+        # точку трансформации на фигуре под курсором
+        self.pivot_pick_mode = False
         #endregion
 
         #region Настройки камеры и запись в render_settings
@@ -355,6 +368,15 @@ class RenderPreviewParams(QtCore.QObject):
         self.render_settings[extract_name(f"{self.outline_thickness=}")] = self.outline_thickness
         self.render_settings[extract_name(f"{self.outline_invert=}")] = self.outline_invert
 
+        #region Маркер активной точки трансформации
+        self.pivot_marker_enabled = True
+        self.pivot_marker_radius_px = 5.0
+        self.pivot_marker_color = [1.0, 0.2, 0.2]
+        self.render_settings[extract_name(f"{self.pivot_marker_enabled=}")] = self.pivot_marker_enabled
+        self.render_settings[extract_name(f"{self.pivot_marker_radius_px=}")] = self.pivot_marker_radius_px
+        self.render_settings[extract_name(f"{self.pivot_marker_color=}")] = self.pivot_marker_color
+        #endregion
+
         self.render_settings[extract_name(f"{self.frame_export_resolution_scale=}")] = self.frame_export_resolution_scale
         self.render_settings[extract_name(f"{self.frame_export_show_floor=}")] = self.frame_export_show_floor
         self.render_settings[extract_name(f"{self.frame_export_transparent_background=}")] = self.frame_export_transparent_background
@@ -383,6 +405,10 @@ class RenderPreviewParams(QtCore.QObject):
         self.control_settings[extract_name(f"{self.camera_pan_sensitivity=}")] = self.camera_pan_sensitivity
         self.control_settings[extract_name(f"{self.object_translate_sensitivity=}")] = self.object_translate_sensitivity
         self.control_settings[extract_name(f"{self.camera_dolly_speed=}")] = self.camera_dolly_speed
+        # Оси кнопок «Отразить»: "world" — мировые, "object" — вместе с поворотом
+        # фигуры, которой принадлежит активная точка трансформации
+        self.pivot_mirror_frame = "world"
+        self.control_settings[extract_name(f"{self.pivot_mirror_frame=}")] = self.pivot_mirror_frame
         #endregion
 
         #region Выделение операций
@@ -422,6 +448,8 @@ class RenderPreviewParams(QtCore.QObject):
 
     def emit_scene_changed(self, *, record_history=True):
         if self.scene_root is not None:
+            # Привязанные листья выводятся из целей до сборки операций и снимка истории
+            solve_attachments(self.scene_root)
             self.rebuild_operations()
             if record_history:
                 self.scene_history.record(self.scene_root)
@@ -746,6 +774,8 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
 
     pick_resolved = pyqtSignal(int)  # индекс операции под кликом; -1 — промах
 
+    pivot_picked = pyqtSignal(int, object, float)  # (индекс операции, мировая позиция хита, время кадра)
+
     MODE_NONE = 0
 
     MODE_OBJECT_ROTATE = 1
@@ -805,7 +835,7 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         self._pick_seq = 0
         # Хранится только последний запрос: кадр может быть отброшен как
         # устаревший или отменён (resize/экспорт), и ответ на него не придёт.
-        self._pending_picks: dict[int, tuple[float, float]] = {}
+        self._pending_picks: dict[int, tuple[float, float, bool]] = {}
         #endregion
 
         #region Экспорт кадра
@@ -836,6 +866,7 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         self._drag_selected_objects = []
         self._drag_start_object_rots = []
         self._drag_start_object_positions = []
+        self._drag_pivot_center = None
 
         # Клик ЛКМ без сдвига — выбор объекта под курсором
         self._click_press_pos = None
@@ -960,6 +991,75 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
     #endregion
 
     #region Цикл рендера
+    def _project_to_uv(self, point):
+        """Мировая точка → (доля экрана, глубина); None, если точка за камерой.
+
+        Доля экрана (0..1, y вверх) считается по фактической развёртке
+        основного шейдера: sdf_vert.glsl отдаёт v_uv = in_pos (clip, −1..1),
+        а sdf_frag_primary_ray.frag делает uv = v_uv * 2.0 − 1.0, то есть
+        uv = 4·f − 3. Проекция считается теми же базисными векторами, что и
+        управление камерой.
+        """
+        cam_pos = self.params.camera_pos
+        right, up, forward = camera_basis_vectors(self.params.camera_rot)
+        d = QVector3D(point[0] - cam_pos[0], point[1] - cam_pos[1], point[2] - cam_pos[2])
+        depth = QVector3D.dotProduct(d, forward)
+        if depth < 1e-4:
+            return None
+        focal = 1.0 / math.tan(0.5 * math.radians(float(self.params.camera_fov_deg)))
+        width = max(1.0, float(self.width()))
+        height = max(1.0, float(self.height()))
+        u = QVector3D.dotProduct(d, right) / depth * focal / (width / height)
+        v = QVector3D.dotProduct(d, up) / depth * focal
+        # Если вершинный шейдер исправят на v_uv = in_pos * 0.5 + 0.5,
+        # здесь должно быть (u * 0.5 + 0.5, v * 0.5 + 0.5)
+        return ((u + 3.0) * 0.25, (v + 3.0) * 0.25), depth
+
+    def _pivot_marker_payload(self):
+        """Маркер активной точки трансформации: центр и концы осей в uv экрана.
+
+        Оси берутся в мире или в осях объекта (params.pivot_mirror_frame) —
+        те же, что используют кнопки «Отразить». Точка берётся в текущий момент
+        времени, поэтому маркер стоит на фигуре и едет вместе с ней, в том
+        числе по траектории. Если точки нет в кадре — маркера нет.
+        """
+        if not self.params.pivot_marker_enabled:
+            return None
+        try:
+            figures = self.params.get_selected_figures()
+            point, owner = resolve_selection_pivot(
+                self.params.scene_root,
+                self.params.selected_node_ids,
+                figures,
+                float(self.params.time_value),
+            )
+            if point is None:
+                return None
+            projected = self._project_to_uv(point)
+            if projected is None:
+                return None
+            center, depth = projected
+            if not (0.0 <= center[0] <= 1.0 and 0.0 <= center[1] <= 1.0):
+                return None
+            # На экране по высоте укладывается 4 единицы uv (см. _project_to_uv),
+            # поэтому для масштаба берётся половина высоты виджета
+            axis_len = PIVOT_AXIS_LENGTH_PX * world_units_per_pixel(
+                depth, self.height() * 0.5, self.params.camera_fov_deg)
+            axes = []
+            for axis in ("x", "y", "z"):
+                direction = mirror_plane_normal(axis, self.params.pivot_mirror_frame, owner)
+                end = self._project_to_uv((
+                    point[0] + direction[0] * axis_len,
+                    point[1] + direction[1] * axis_len,
+                    point[2] + direction[2] * axis_len,
+                ))
+                axes.append(list(end[0]) if end is not None else None)
+            return {"center": list(center), "axes": axes}
+        except Exception as exc:
+            log_debug(localization.get_text(
+                "render_previewer.active_pivot_world.failed.log_debug", error=exc))
+            return None
+
     def request_render(self):
         if not self._renderer_initialized or self.renderer is None:
             return
@@ -981,7 +1081,7 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         self.renderer.start_frame({
             "textures": list(self.params.texture_images) or None,
             "chunk_interval_ms": int(profile["chunk_interval_ms"]),
-            "pick_requests": [(rid, nx, ny) for rid, (nx, ny) in self._pending_picks.items()],
+            "pick_requests": [(rid, nx, ny, want) for rid, (nx, ny, want) in self._pending_picks.items()],
             "params": {
                 "cam_pos": list(self.params.camera_pos),
                 "cam_rot": list(self.params.camera_rot),
@@ -1006,6 +1106,11 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
                 "outline_color": list(self.params.outline_color),
                 "outline_thickness": self.params.outline_thickness,
                 "outline_invert": bool(self.params.outline_invert),
+
+                "pivot_marker": self._pivot_marker_payload(),
+                "pivot_marker_enabled": bool(self.params.pivot_marker_enabled),
+                "pivot_marker_radius_px": float(self.params.pivot_marker_radius_px),
+                "pivot_marker_color": list(self.params.pivot_marker_color),
 
                 "sample_seed": int(0), "dispersion": float(0), "sample_count": int(1), "sample_id": int(0), # заглушки
 
@@ -1053,8 +1158,12 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
             QtCore.QTimer.singleShot(0, self.request_render)
 
     #region Пик объекта под курсором
-    def pick_at(self, pos: QtCore.QPoint) -> int:
-        """Запросить объект под точкой виджета; ответ придёт в pick_resolved."""
+    def pick_at(self, pos: QtCore.QPoint, want_position: bool = False) -> int:
+        """Запросить объект под точкой виджета; ответ придёт в pick_resolved.
+
+        want_position — запрос точки трансформации: ответ придёт в pivot_picked
+        с мировой позицией хита, выделение при этом не меняется.
+        """
         if not self._renderer_initialized or self.renderer is None:
             return -1
 
@@ -1062,7 +1171,7 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         request_id = self._pick_seq
         nx = min(1.0, max(0.0, pos.x() / max(1, self.width())))
         ny = min(1.0, max(0.0, pos.y() / max(1, self.height())))
-        self._pending_picks = {request_id: (nx, ny)}
+        self._pending_picks = {request_id: (nx, ny, bool(want_position))}
 
         if self._export_state is not None or self._render_in_progress:
             # запрос уедет со следующим кадром — после рендера или экспорта
@@ -1072,9 +1181,10 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
             self.request_render()
         return request_id
 
-    def _on_pick_result(self, request_id: int, node_index: int):
+    def _on_pick_result(self, request_id: int, node_index: int, world_pos=None, frame_time: float = 0.0):
         request_id = int(request_id)
-        if self._pending_picks.pop(request_id, None) is None:
+        request = self._pending_picks.pop(request_id, None)
+        if request is None:
             return  # ответ уже получен или запрос перекрыт новым
         if request_id != self._pick_seq:
             return
@@ -1086,6 +1196,11 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
             and operations[index] is not None
             and operations[index].figure is not None
         )
+        if request[2]:
+            # Запрос точки трансформации: выделение не меняем
+            if hit and world_pos is not None:
+                self.pivot_picked.emit(index, tuple(world_pos), float(frame_time))
+            return
         # Через превью — только одиночный выбор; промах снимает выделение
         self.params.set_selected_operation_indices([index] if hit else [])
         self.pick_resolved.emit(index if hit else -1)
@@ -1394,8 +1509,10 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
                 start_positions=self._drag_start_object_positions,
                 start_rotations=self._drag_start_object_rots,
                 sensitivity=self.params.object_rotate_sensitivity,
+                center=self._drag_pivot_center,
             )
             self._apply_group_transform(figures, new_positions, new_rotations)
+            reanchor_attachments(self.params.scene_root, figures)
             self.params.emit_scene_changed()
 
         elif self._mouse_mode == self.MODE_OBJECT_TRANSLATE:
@@ -1449,10 +1566,11 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
             self._drag_selected_objects = []
             self._drag_start_object_rots = []
             self._drag_start_object_positions = []
+            self._drag_pivot_center = None
             self._drag_group_screen_center = QtCore.QPointF()
 
             if is_click:
-                self.pick_at(event.pos())
+                self.pick_at(event.pos(), want_position=bool(self.params.pivot_pick_mode))
         else:
             self._begin_mouse_drag_session(event.pos(), buttons)
             self.begin_external_fast_mode()
@@ -1608,6 +1726,7 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
         self._drag_selected_objects = []
         self._drag_start_object_rots = []
         self._drag_start_object_positions = []
+        self._drag_pivot_center = None
         self._drag_group_screen_center = QtCore.QPointF(
             0.5 * self.width(),
             0.5 * self.height(),
@@ -1617,6 +1736,21 @@ class SDFRenderPreviewer(QtWidgets.QWidget):
             self._drag_selected_objects = self.params.get_selected_figures()
             self._drag_start_object_rots = [list(figure.rotation) for figure in self._drag_selected_objects]
             self._drag_start_object_positions = [list(figure.translation) for figure in self._drag_selected_objects]
+            if self._mouse_mode == self.MODE_OBJECT_ROTATE:
+                # Центр вращения фиксируется на время drag: активная точка
+                # трансформации неподвижна при повороте вокруг себя
+                try:
+                    point, _owner = resolve_selection_pivot(
+                        self.params.scene_root,
+                        self.params.selected_node_ids,
+                        self._drag_selected_objects,
+                        float(self.params.time_value),
+                    )
+                except Exception as exc:
+                    log_debug(localization.get_text(
+                        "render_previewer.active_pivot_world.failed.log_debug", error=exc))
+                    point = None
+                self._drag_pivot_center = point
 
     @staticmethod
     def _apply_group_transform(figures, positions, rotations=None):

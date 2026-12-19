@@ -20,6 +20,8 @@ L_RU: dict[str, str] = {
 "db.migrate.conn.in_transaction.error": "Миграцию нельзя начинать внутри открытой транзакции",
 "db.migrate.version.error": "Версия БД {version} новее поддерживаемой {SCHEMA_VERSION}",
 "db.migrate.migrating_schema.log_debug": "SDForge.db:база данных мигрируется по схеме v{target_version}",
+"db.backup.created.log_debug": "SDForge.db: перед миграцией создана копия БД {path}",
+"db.backup.error": "Не удалось создать копию БД {path} перед миграцией: {error}",
 #endregion
 
 #region repository
@@ -135,6 +137,10 @@ L_RU: dict[str, str] = {
 "math_utils.figures_center.error.weights_count_missmatch": "Веса должны соответствовать количеству позиций",
 #endregion
 
+#region pivots
+"pivots.figure_eval_pos_rot.trajectory_failed.log_debug": "SDForge.pivots: траектория фигуры не выполнилась: {error}",
+#endregion
+
 #region forms
 "forms.add_spec.error.unknown_kind": "Неизвестный kind: {kind!r}",
 "forms.color_field.title": "Цвет",
@@ -142,6 +148,8 @@ L_RU: dict[str, str] = {
 "forms.color_field.krita_foreground.tooltip": "Взять цвет переднего плана (кисти) из Krita",
 "forms.color_field.krita_background.button": "Фон",
 "forms.color_field.krita_background.tooltip": "Взять фоновый цвет из Krita",
+"forms.collapse_all": "Свернуть всё",
+"forms.expand_all": "Развернуть всё",
 
 #endregion
 
@@ -215,6 +223,49 @@ L_RU: dict[str, str] = {
 "inspector_panel.build_figure_fields.repeat_count_z": "Копий Z:",
 "inspector_panel.build_figure_fields.repeat_step": "Шаг / радиус:",
 "inspector_panel.build_figure_fields.textures": "Текстуры",
+"inspector_panel.pivot.header": "Точки трансформации",
+"inspector_panel.pivot.origin": "Начало координат",
+"inspector_panel.pivot.active": "Активная точка:",
+"inspector_panel.pivot.missing": "Точка не найдена",
+"inspector_panel.pivot.add": "Добавить точку",
+"inspector_panel.pivot.rename.button": "Имя",
+"inspector_panel.pivot.rename.title": "Переименовать точку",
+"inspector_panel.pivot.rename.label": "Новое имя:",
+"inspector_panel.pivot.remove.button": "Удалить",
+"inspector_panel.pivot.marker": "Показывать маркер:",
+"inspector_panel.pivot.pick_mode": "Ставить точку кликом:",
+"inspector_panel.pivot_group.label": "Центр вращения:",
+"inspector_panel.pivot_group.center": "Общий центр",
+"inspector_panel.attach.header": "Привязка",
+"inspector_panel.attach.none": "Нет",
+"inspector_panel.attach.target": "Цель:",
+"inspector_panel.attach.target_missing": "Цель не найдена",
+"inspector_panel.attach.self_pivot": "Своя точка:",
+"inspector_panel.attach.rel_rotation": "Поворот относительно цели:",
+"inspector_panel.attach.status.ok": "Привязано: {target} → {target_pivot}, своя точка: {self_pivot}",
+"inspector_panel.attach.status.target_missing": "Привязка недействительна: цель удалена",
+"inspector_panel.attach.status.pivot_missing": "Привязка недействительна: точка не найдена",
+"inspector_panel.attach.status.cycle": "Привязка недействительна: цикл привязок",
+"inspector_panel.attach.status.trajectory": "Привязка недействительна: у листа или цели есть траектория",
+"inspector_panel.mirror.frame": "Оси вращения:",
+"inspector_panel.mirror.frame.world": "Мир",
+"inspector_panel.mirror.frame.object": "Объект",
+"inspector_panel.mirror.axis_x": "Отразить X",
+"inspector_panel.mirror.axis_y": "Отразить Y",
+"inspector_panel.mirror.axis_z": "Отразить Z",
+"inspector_panel.section.figure": "Фигура",
+"inspector_panel.section.group": "Параметры группы",
+"inspector_panel.section.mirror": "Отражение",
+"inspector_panel.section.shape": "Форма",
+"inspector_panel.lock.label": "Фиксация точек",
+"inspector_panel.lock.locked.tooltip": "Точки зафиксированы: не следуют за масштабом и элонгацией",
+"inspector_panel.lock.unlocked.tooltip": "Точки следуют за масштабом и элонгацией",
+"inspector_panel.rotation_info.leaf": "Вращение вокруг активной точки: {pivot}",
+"inspector_panel.rotation_info.missing": "Активная точка не найдена — вращение вокруг начала координат",
+"inspector_panel.rotation_info.attached": "Поворот выводится из привязки: {target} → {target_pivot}",
+"inspector_panel.rotation_info.group_center": "Вращение вокруг общего центра группы",
+"inspector_panel.rotation_info.group_pivot": "Вращение вокруг точки «{pivot}» листа «{leaf}»",
+"inspector_panel.rotation_info.multi": "Вращение вокруг общего центра выделения",
 
 #endregion
 
@@ -387,6 +438,7 @@ L_RU: dict[str, str] = {
 "render_previewer._paint_loading_splash.shader_failed.hint": "Исправьте шейдер — превью пересоберётся само",
 "render_previewer._paint_loading_splash.loading": "Загрузка шейдеров{dots}",
 "render_previewer._warmup_then_initialize.failed.log_debug": "SDForge.previewer: не удалось запустить прогрев перед пересборкой шейдера: {error}",
+"render_previewer.active_pivot_world.failed.log_debug": "SDForge.previewer: не удалось вычислить точку трансформации: {error}",
 #endregion
 
 #region scene_controller
@@ -394,6 +446,7 @@ L_RU: dict[str, str] = {
 "scene_controller._rebuild_texture_images.loader_failed.error.log_debug": "SDForge.ctrl: texture_loader не смог загрузить {filename!r}: {error}",
 "scene_controller._rebuild_texture_images.texture_unresolved.log_debug": "SDForge.ctrl: текстура {filename!r} не загружена, пропускается",
 "scene_controller.commit_node.no_db_id.log_debug": "SDForge.ctrl: commit_node вызван для узла без db_id",
+"scene_controller.mirror_selection.pivot_failed.log_debug": "SDForge.ctrl: не удалось вычислить точку трансформации для отражения: {error}",
 #endregion
 
 #region init_diagnostics
@@ -453,6 +506,8 @@ L_EN: dict[str, str] = {
 "db.migrate.conn.in_transaction.error": "Migration cannot be started inside an open transaction",
 "db.migrate.version.error": "Database version {version} is newer than supported {SCHEMA_VERSION}",
 "db.migrate.migrating_schema.log_debug": "SDForge.db: database schema is migrating to v{target_version}",
+"db.backup.created.log_debug": "SDForge.db: database backup created before migration: {path}",
+"db.backup.error": "Failed to create database backup {path} before migration: {error}",
 #endregion
 
 #region repository
@@ -568,6 +623,10 @@ L_EN: dict[str, str] = {
 "math_utils.figures_center.error.weights_count_missmatch": "weights must match positions length",
 #endregion
 
+#region pivots
+"pivots.figure_eval_pos_rot.trajectory_failed.log_debug": "SDForge.pivots: figure trajectory failed: {error}",
+#endregion
+
 #region forms
 "forms.add_spec.error.unknown_kind": "Unknown kind: {kind!r}",
 "forms.color_field.title": "Color",
@@ -575,6 +634,8 @@ L_EN: dict[str, str] = {
 "forms.color_field.krita_foreground.tooltip": "Use the foreground (brush) color from Krita",
 "forms.color_field.krita_background.button": "Background",
 "forms.color_field.krita_background.tooltip": "Use the background color from Krita",
+"forms.collapse_all": "Collapse all",
+"forms.expand_all": "Expand all",
 
 #endregion
 
@@ -648,6 +709,49 @@ L_EN: dict[str, str] = {
 "inspector_panel.build_figure_fields.repeat_count_z": "Copies Z:",
 "inspector_panel.build_figure_fields.repeat_step": "Step / radius:",
 "inspector_panel.build_figure_fields.textures": "Textures",
+"inspector_panel.pivot.header": "Transform pivots",
+"inspector_panel.pivot.origin": "Origin",
+"inspector_panel.pivot.active": "Active pivot:",
+"inspector_panel.pivot.missing": "Pivot not found",
+"inspector_panel.pivot.add": "Add pivot",
+"inspector_panel.pivot.rename.button": "Name",
+"inspector_panel.pivot.rename.title": "Rename pivot",
+"inspector_panel.pivot.rename.label": "New name:",
+"inspector_panel.pivot.remove.button": "Delete",
+"inspector_panel.pivot.marker": "Show marker:",
+"inspector_panel.pivot.pick_mode": "Place pivot by click:",
+"inspector_panel.pivot_group.label": "Rotation center:",
+"inspector_panel.pivot_group.center": "Common center",
+"inspector_panel.attach.header": "Attachment",
+"inspector_panel.attach.none": "None",
+"inspector_panel.attach.target": "Target:",
+"inspector_panel.attach.target_missing": "Target not found",
+"inspector_panel.attach.self_pivot": "Own pivot:",
+"inspector_panel.attach.rel_rotation": "Rotation relative to target:",
+"inspector_panel.attach.status.ok": "Attached: {target} → {target_pivot}, own pivot: {self_pivot}",
+"inspector_panel.attach.status.target_missing": "Attachment invalid: target deleted",
+"inspector_panel.attach.status.pivot_missing": "Attachment invalid: pivot not found",
+"inspector_panel.attach.status.cycle": "Attachment invalid: attachment cycle",
+"inspector_panel.attach.status.trajectory": "Attachment invalid: leaf or target has a trajectory",
+"inspector_panel.mirror.frame": "Rotation axes:",
+"inspector_panel.mirror.frame.world": "World",
+"inspector_panel.mirror.frame.object": "Object",
+"inspector_panel.mirror.axis_x": "Mirror X",
+"inspector_panel.mirror.axis_y": "Mirror Y",
+"inspector_panel.mirror.axis_z": "Mirror Z",
+"inspector_panel.section.figure": "Figure",
+"inspector_panel.section.group": "Group parameters",
+"inspector_panel.section.mirror": "Mirror",
+"inspector_panel.section.shape": "Shape",
+"inspector_panel.lock.label": "Lock pivots",
+"inspector_panel.lock.locked.tooltip": "Pivots locked: they do not follow scale and elongation",
+"inspector_panel.lock.unlocked.tooltip": "Pivots follow scale and elongation",
+"inspector_panel.rotation_info.leaf": "Rotation around the active pivot: {pivot}",
+"inspector_panel.rotation_info.missing": "Active pivot not found — rotation around the origin",
+"inspector_panel.rotation_info.attached": "Rotation is derived from the attachment: {target} → {target_pivot}",
+"inspector_panel.rotation_info.group_center": "Rotation around the group's common center",
+"inspector_panel.rotation_info.group_pivot": "Rotation around pivot “{pivot}” of leaf “{leaf}”",
+"inspector_panel.rotation_info.multi": "Rotation around the selection's common center",
 
 #endregion
 
@@ -819,6 +923,7 @@ L_EN: dict[str, str] = {
 "render_previewer._paint_loading_splash.shader_failed.hint": "Fix the shader — the preview will rebuild itself",
 "render_previewer._paint_loading_splash.loading": "Loading shaders{dots}",
 "render_previewer._warmup_then_initialize.failed.log_debug": "SDForge.previewer: failed to start warmup before shader rebuild: {error}",
+"render_previewer.active_pivot_world.failed.log_debug": "SDForge.previewer: failed to compute transform pivot: {error}",
 #endregion
 
 #region scene_controller
@@ -826,6 +931,7 @@ L_EN: dict[str, str] = {
 "scene_controller._rebuild_texture_images.loader_failed.error.log_debug": "SDForge.ctrl: texture_loader failed for {filename!r}: {error}",
 "scene_controller._rebuild_texture_images.texture_unresolved.log_debug": "SDForge.ctrl: texture {filename!r} unresolved, skipped",
 "scene_controller.commit_node.no_db_id.log_debug": "SDForge.ctrl: commit_node called on node without db_id",
+"scene_controller.mirror_selection.pivot_failed.log_debug": "SDForge.ctrl: failed to compute transform pivot for mirroring: {error}",
 #endregion
 
 #region init_diagnostics

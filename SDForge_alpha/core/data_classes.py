@@ -39,6 +39,9 @@ BINARY_OP_TYPES = set(range(0, len(BINARY_OP_TYPE_NAMES)))
 
 texture_array_size = float(DEFAULT_TEXTURE_MAX_SIZE)
 
+# Зарезервированное имя точки трансформации — начало координат фигуры
+ORIGIN_PIVOT = "origin"
+
 @dataclass
 class RGBA:
     r: float
@@ -151,7 +154,12 @@ class Figure:
 
         trajectory_fn_id: str = "",
         trajectory_params: list = None,
-        trajectory_fn = None
+        trajectory_fn = None,
+
+        pivots: dict = None,
+        pivot_active: str = ORIGIN_PIVOT,
+        pivot_attach: dict = None,
+        pivot_locked: bool = False
     ):
         self.type = figure_type
         self.albedo = albedo or [1.0, 1.0, 1.0]
@@ -185,6 +193,15 @@ class Figure:
                 # толерантное чтение: недостающие параметры добираются дефолтами реестра
                 self.trajectory_params = {**spec.params, **self.trajectory_params}
         self.trajectory_fn = trajectory_fn
+
+        # Точки трансформации в локальных осях фигуры (после translation/rotation,
+        # до repeat/scale/elongation): {имя: [x, y, z]}; ORIGIN_PIVOT — начало координат
+        self.pivots = dict(pivots or {})
+        self.pivot_active = pivot_active or ORIGIN_PIVOT
+        # Привязка к точке другого листа: target_db_id, target_pivot, self_pivot, rel_rotation
+        self.pivot_attach = dict(pivot_attach or {})
+        # True — точки зафиксированы и не следуют за scale/elongation
+        self.pivot_locked = bool(pivot_locked)
 
     def calculate_textures(self, albedo_texture: FigureTexture, normal_texture: FigureTexture, height_texture: FigureHeightmap)-> tuple[list[int], list[list[float]]]:
         """
@@ -326,6 +343,7 @@ class GroupOperation:
         unary_operands: list[float] = None,
         parent: "GroupOperation" = None,
         childs: list["TreeObject | GroupOperation | Operation"]  = None,
+        pivot_ref: str = "",
     ):
         if op_type not in BINARY_OP_TYPES:
             raise ValueError(localization.get_text("data_classes.group_operation.error.binary_op_type_missmatch", op_type=op_type))
@@ -340,7 +358,9 @@ class GroupOperation:
         if len(self.unary_operands) != 4:
             raise ValueError(localization.get_text("data_classes.group_operation.init.error.operands_count_missmatch"))
         self.parent = parent
-        
+        # Центр вращения группы: "" — общий центр, иначе JSON {"leaf": db_id, "pivot": имя}
+        self.pivot_ref = pivot_ref or ""
+
         self.childs: list["TreeObject | GroupOperation"] = []
 
         for child in (childs or []):

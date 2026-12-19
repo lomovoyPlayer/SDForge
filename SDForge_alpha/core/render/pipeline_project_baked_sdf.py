@@ -811,10 +811,12 @@ mat2 rot2d(float a) {
     return mat2(c, -s, s, c);
 }
 
-vec3 inverseRotate3D(vec3 p, vec3 angles) {
-    p.xy = rot2d(-angles.z) * p.xy;
-    p.xz = rot2d(-angles.y) * p.xz;
-    p.yz = rot2d(-angles.x) * p.yz;
+// Мир → камера. Камера в sdf_frag_primary_ray.frag вращается как v *= rotate(a)
+// (X, затем Y, затем Z), поэтому обратный поворот — Z, Y, X с обратными знаками.
+vec3 worldToCamera(vec3 p, vec3 angles) {
+    p.xy *= rot2d(-angles.z);
+    p.xz *= rot2d(-angles.y);
+    p.yz *= rot2d(-angles.x);
     return p;
 }
 
@@ -831,7 +833,7 @@ void main() {
     }
 
     // Репроекция hitPos в экранные координаты прошлого кадра
-    vec3 pCam = inverseRotate3D(currPosT.xyz - u_prevCamPos, u_prevCamRot);
+    vec3 pCam = worldToCamera(currPosT.xyz - u_prevCamPos, u_prevCamRot);
     if (pCam.z >= -1e-4) {
         outAccum = vec4(currCol.rgb, 1.0);
         return;
@@ -840,7 +842,9 @@ void main() {
     float focal = 1.0 / tan(0.5 * radians(u_prevFovYDeg));
     vec2 ndc = (pCam.xy / (-pCam.z)) * focal;
     ndc.x /= (u_resolution.x / max(u_resolution.y, 1.0));
-    vec2 prevUV = ndc * 0.5 + 0.5;
+    // Развёртка основного шейдера: v_uv = in_pos (clip, -1..1), uv = v_uv * 2.0 - 1.0,
+    // поэтому доля экрана f = (uv + 3.0) / 4.0, а не uv * 0.5 + 0.5
+    vec2 prevUV = (ndc + 3.0) * 0.25;
 
     if (any(lessThan(prevUV, vec2(0.001))) || any(greaterThan(prevUV, vec2(0.999)))) {
         outAccum = vec4(currCol.rgb, 1.0);
@@ -997,6 +1001,23 @@ void main() {
 }
 """
 
+# Копия мировой позиции первичного хита для пика точки трансформации: отдельный
+# буфер, потому что g_prev_a перезаписывается отскоками, а в fast mode
+# prev_prim_gbuf не обновляется.
+_PREVIEW_PICKPOS_COPY_FRAG = """
+#version 330 core
+precision highp float;
+
+uniform sampler2D u_srcHitPosT;
+
+layout(location = 0) out vec4 outHitPosT;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    outHitPosT = texelFetch(u_srcHitPosT, px, 0);
+}
+"""
+
 _PREVIEW_OUTLINE_FRAG = """
 #version 330 core
 precision highp float;
@@ -1043,6 +1064,73 @@ void main() {
         }
     }
     discard;
+}
+"""
+
+# Маркер активной точки трансформации: диск в экранном пространстве поверх
+# превью, без теста глубины — точка видна, даже если она внутри фигуры.
+# Толщина линий осей маркера в пикселях экрана
+_PIVOT_MARKER_LINE_PX = 2.0
+
+# Маркер активной точки трансформации: точка и оси X/Y/Z в экранном пространстве
+# поверх превью, без теста глубины — точка видна, даже если она внутри фигуры.
+_PREVIEW_PIVOT_MARKER_FRAG = """#version 330 core
+precision highp float;
+
+uniform vec2  u_resolution;
+uniform vec2  u_pivotCenter;      // центр в uv (y вверх)
+uniform vec2  u_pivotAxisX;       // концы осей в uv
+uniform vec2  u_pivotAxisY;
+uniform vec2  u_pivotAxisZ;
+uniform vec3  u_pivotAxisVisible; // 1 — ось нарисована
+uniform float u_pivotRadius;      // радиус точки, пиксели рендера
+uniform float u_pivotLineWidth;   // толщина линий, пиксели рендера
+uniform vec3  u_pivotColor;
+
+layout(location = 0) out vec4 outColor;
+
+float segmentDistance(vec2 p, vec2 a, vec2 b) {
+    vec2 ab = b - a;
+    float len2 = dot(ab, ab);
+    float t = (len2 > 1e-8) ? clamp(dot(p - a, ab) / len2, 0.0, 1.0) : 0.0;
+    return distance(p, a + ab * t);
+}
+
+void main() {
+    vec2 px = gl_FragCoord.xy;
+    vec2 center = u_pivotCenter * u_resolution;
+
+    float dist = distance(px, center);
+    if (dist <= u_pivotRadius) {
+        // Тёмная кайма — маркер читается и на светлом, и на тёмном фоне
+        float border = max(1.0, u_pivotRadius * 0.3);
+        outColor = (dist > u_pivotRadius - border) ? vec4(0.0, 0.0, 0.0, 1.0)
+                                                   : vec4(u_pivotColor, 1.0);
+        return;
+    }
+
+    // Оси, ушедшие за камеру, не рисуются. Скрытые оси получают заведомо
+    // большое расстояние напрямую: mix() с 1e9 теряет точность float32
+    // (результат квантуется с шагом 64), и порог перестаёт работать.
+    vec3 axisDist = vec3(1e9);
+    if (u_pivotAxisVisible.x > 0.5) {
+        axisDist.x = segmentDistance(px, center, u_pivotAxisX * u_resolution);
+    }
+    if (u_pivotAxisVisible.y > 0.5) {
+        axisDist.y = segmentDistance(px, center, u_pivotAxisY * u_resolution);
+    }
+    if (u_pivotAxisVisible.z > 0.5) {
+        axisDist.z = segmentDistance(px, center, u_pivotAxisZ * u_resolution);
+    }
+
+    float nearest = min(axisDist.x, min(axisDist.y, axisDist.z));
+    if (nearest > max(0.75, 0.5 * u_pivotLineWidth)) {
+        discard;
+    }
+    vec3 axisColor = (nearest == axisDist.x) ? vec3(1.00, 0.25, 0.25)
+                  : (nearest == axisDist.y) ? vec3(0.30, 0.90, 0.30)
+                                            : vec3(0.35, 0.55, 1.00);
+    outColor = vec4(axisColor, 1.0);
 }
 """
 
@@ -1283,8 +1371,9 @@ class BakedSDFPipelineRenderer(BasePipelineRenderer):
         при движении камеры по бесконечной сцене и при правке отдельных примитивов.
     """
 
-    # (request_id, индекс узла в списке операций; -1 — промах/фон)
-    pick_result = pyqtSignal(int, int)
+    # (request_id, индекс узла в списке операций; -1 — промах/фон, мировая позиция хита
+    # или None, время кадра, в котором сделан пик)
+    pick_result = pyqtSignal(int, int, object, float)
 
     def __init__(
         self,
@@ -1464,6 +1553,86 @@ class BakedSDFPipelineRenderer(BasePipelineRenderer):
             "radius_px": max(1, int(round(thickness / scale))),
             "invert": bool(params.get("outline_invert", False)),
         }
+
+    @staticmethod
+    def _prepare_pivot_marker(pctx: PipelineContext, params: dict[str, Any]) -> None:
+        """Разбор маркера активной точки трансформации в blackboard.
+
+        Экранные координаты (uv, y вверх) считает превьювер — он использует
+        ту же модель камеры, что и основной шейдер.
+        """
+        def uv(value) -> tuple[float, float] | None:
+            try:
+                return (float(value[0]), float(value[1]))
+            except (TypeError, ValueError, IndexError):
+                return None
+
+        marker = params.get("pivot_marker")
+        center: tuple[float, float] | None = None
+        axes: list[tuple[float, float] | None] = [None, None, None]
+        if isinstance(marker, dict):
+            center = uv(marker.get("center"))
+            try:
+                raw_axes = list(marker.get("axes") or ())[:3]
+            except TypeError:
+                raw_axes = []
+            axes = [uv(item) for item in raw_axes] + [None] * (3 - len(raw_axes))
+
+        try:
+            channels = list(params.get("pivot_marker_color") or ())[:3]
+        except TypeError:
+            channels = []
+        color: list[float] = []
+        for channel in channels:
+            try:
+                color.append(min(1.0, max(0.0, float(channel))))
+            except (TypeError, ValueError):
+                color.append(0.0)
+        color.extend([0.0] * (3 - len(color)))
+
+        try:
+            radius = float(params.get("pivot_marker_radius_px", 5.0))
+        except (TypeError, ValueError):
+            radius = 5.0
+        scale = max(float(pctx.preview_scale), 1e-6)
+
+        pctx.blackboard.data["pivot"] = {
+            "enabled": bool(params.get("pivot_marker_enabled", False)) and center is not None,
+            "center": center,
+            "axes": axes,
+            # размеры задаются в пикселях экрана, целевой буфер — в пикселях рендера
+            "radius_px": max(1.0, radius / scale),
+            "line_px": max(1.0, _PIVOT_MARKER_LINE_PX / scale),
+            "color": tuple(color),
+        }
+
+    @staticmethod
+    def _pivot_marker_active(pctx: PipelineContext) -> bool:
+        return bool((pctx.blackboard.data.get("pivot") or {}).get("enabled"))
+
+    @staticmethod
+    def _want_pick_position(pctx: PipelineContext) -> bool:
+        """Есть ли запрос пика, которому нужна мировая позиция хита."""
+        for request in pctx.blackboard.payload.get("pick_requests") or ():
+            if len(request) > 3 and request[3]:
+                return True
+        return False
+
+    @staticmethod
+    def _bind_pivot_uniforms(pctx: PipelineContext, uacc: UniformAccessor) -> None:
+        pivot = pctx.blackboard.data.get("pivot") or {}
+        axes = list(pivot.get("axes") or (None, None, None))
+        uacc.set_value("u_resolution",
+                       (float(pctx.render_w), float(pctx.render_h)))
+        uacc.set_value("u_pivotCenter", tuple(pivot.get("center") or (0.0, 0.0)))
+        uacc.set_value("u_pivotAxisX", tuple(axes[0] or (0.0, 0.0)))
+        uacc.set_value("u_pivotAxisY", tuple(axes[1] or (0.0, 0.0)))
+        uacc.set_value("u_pivotAxisZ", tuple(axes[2] or (0.0, 0.0)))
+        uacc.set_value("u_pivotAxisVisible",
+                       tuple(1.0 if axis is not None else 0.0 for axis in axes))
+        uacc.set_value("u_pivotRadius", float(pivot.get("radius_px", 1.0)))
+        uacc.set_value("u_pivotLineWidth", float(pivot.get("line_px", 1.0)))
+        uacc.set_value("u_pivotColor", tuple(pivot.get("color", (1.0, 0.2, 0.2))))
 
     @staticmethod
     def _outline_active(pctx: PipelineContext) -> bool:
@@ -1803,6 +1972,17 @@ class BakedSDFPipelineRenderer(BasePipelineRenderer):
                     or bool(c.blackboard.payload.get("pick_requests")),
                 ),
                 FragmentStage(
+                    "sdf_preview_save_pickpos",
+                    fragment_shader=_PREVIEW_PICKPOS_COPY_FRAG,
+                    target="prev_prim_pickpos",
+                    target_dtype="f4",
+                    target_filter=(moderngl.NEAREST, moderngl.NEAREST),
+                    samplers={"u_srcHitPosT": "g_prev_a_hit_pos_t"},
+                    uniform_binder=lambda _c, _uacc: None,
+                    chunked=False,
+                    condition=lambda c: self._want_pick_position(c),
+                ),
+                FragmentStage(
                     "sdf_preview_save_primary_gbuf",
                     fragment_shader=_PREVIEW_SAVE_PRIMARY_GBUF_FRAG,
                     target="prev_prim_gbuf",
@@ -2036,6 +2216,18 @@ class BakedSDFPipelineRenderer(BasePipelineRenderer):
                     blend_func=(moderngl.ONE_MINUS_DST_COLOR, moderngl.ZERO, moderngl.ZERO, moderngl.ONE),
                     condition=lambda c: self._outline_active(c) and self._outline_invert(c),
                 ),
+                FragmentStage(
+                    "sdf_preview_pivot_marker",
+                    fragment_shader=_PREVIEW_PIVOT_MARKER_FRAG,
+                    target="preview_rt",
+                    target_dtype="f1",
+                    uniform_binder=self._bind_pivot_uniforms,
+                    chunked=False,
+                    clear_color=None,
+                    enable_flags=moderngl.BLEND,
+                    blend_func=(moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA, moderngl.ONE, moderngl.ONE),
+                    condition=lambda c: self._pivot_marker_active(c),
+                ),
                 CPUStage("sdf_preview_prof_post", lambda c: self._prof_mark(c, "post")),
                 CPUStage("sdf_preview_readback", self._stage_preview_readback),
                 CPUStage("sdf_preview_prof_rb", lambda c: self._prof_mark(c, "readback")),
@@ -2172,6 +2364,7 @@ class BakedSDFPipelineRenderer(BasePipelineRenderer):
 
         base_params = dict(payload["params"])
         self._prepare_selection_and_outline(pctx, base_params)
+        self._prepare_pivot_marker(pctx, base_params)
         fast_mode = bool(base_params.get("fast_mode", False))
         if fast_mode:
             self._hist_valid = False
@@ -2234,8 +2427,15 @@ class BakedSDFPipelineRenderer(BasePipelineRenderer):
             return
 
         target = pctx.pool.targets.get("prev_prim_nodeid")
-        for request_id, nx, ny in requests:
+        pos_target = pctx.pool.targets.get("prev_prim_pickpos")
+        # Позиция хита соответствует времени кадра, а не моменту клика
+        frame_time = float(pctx.blackboard.payload.get("params", {}).get("time_val", 0.0))
+        for request in requests:
+            request_id, nx, ny = request[:3]
+            want_position = len(request) > 3 and bool(request[3])
             node = -1
+            position = None
+            px = py = 0
             if target is not None:
                 try:
                     px = min(max(int(float(nx) * pctx.render_w), 0), pctx.render_w - 1)
@@ -2245,7 +2445,14 @@ class BakedSDFPipelineRenderer(BasePipelineRenderer):
                 except Exception as exc:
                     self._dbg("renderer_mgl._stage_preview_pick.read_failed.error.log_debug", error=exc)
                     node = -1
-            self.pick_result.emit(int(request_id), node)
+            if want_position and node >= 0 and pos_target is not None:
+                try:
+                    raw = pos_target.fbo.read(viewport=(px, py, 1, 1), components=4, dtype="f4")
+                    position = struct.unpack("<4f", raw)[:3]
+                except Exception as exc:
+                    self._dbg("renderer_mgl._stage_preview_pick.read_failed.error.log_debug", error=exc)
+                    position = None
+            self.pick_result.emit(int(request_id), node, position, frame_time)
 
     def _stage_export_init(self, pctx: PipelineContext) -> None:
         state = self._state(pctx)

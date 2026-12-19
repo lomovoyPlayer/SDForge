@@ -22,7 +22,7 @@ from ... import localization
 
 from ...config import DB_FILE, log_debug
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA_V1 = """
 -- Глобальные настройки
@@ -107,9 +107,15 @@ INSERT INTO meta DEFAULT VALUES;
 
 # Номер версии -> SQL-скрипт миграции.
 # Старые скрипты не редактируем: существующая БД проходит только новые версии. На текущий момент не обратная совместимость не поддерживается.
+_SCHEMA_V3 = """
+-- Центр вращения группы: '' — общий центр, иначе JSON {"leaf": db_id, "pivot": имя точки}
+ALTER TABLE nodes ADD COLUMN pivot_ref TEXT NOT NULL DEFAULT '';
+"""
+
 _MIGRATIONS = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
+    3: _SCHEMA_V3,
 }
 
 def get_schema_version(conn: sqlite3.Connection) -> int:
@@ -156,6 +162,37 @@ def migrate(conn: sqlite3.Connection):
 
         version = target_version
 
+def _backup_before_migration(conn: sqlite3.Connection, path: str) -> None:
+    """Копия существующей БД перед миграцией: <path>.v<version>.bak.
+
+    Копия снимается онлайн-бэкапом SQLite (вместе с содержимым WAL) и не
+    перезаписывается: после неудачной миграции БД не меняется, поэтому
+    прежняя копия остаётся валидной. Новая БД (version 0) не копируется.
+    """
+    if path == ":memory:" or not os.path.isfile(path):
+        return
+    version = get_schema_version(conn)
+    if version < 1 or version >= SCHEMA_VERSION:
+        return
+    backup_path = f"{path}.v{version}.bak"
+    if os.path.exists(backup_path):
+        return
+    try:
+        dst = sqlite3.connect(backup_path)
+        try:
+            conn.backup(dst)
+        finally:
+            dst.close()
+    except Exception as exc:
+        try:
+            os.remove(backup_path)
+        except OSError:
+            pass
+        raise RuntimeError(
+            localization.get_text("db.backup.error", path=backup_path, error=exc)
+        ) from exc
+    log_debug(localization.get_text("db.backup.created.log_debug", path=backup_path))
+
 def connect(db_path:str=None):
     """Создаёт новое подключение и применяет миграции."""
     path = db_path or DB_FILE
@@ -166,6 +203,7 @@ def connect(db_path:str=None):
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 5000")
+    _backup_before_migration(conn, path)
     migrate(conn)
     return conn
 
